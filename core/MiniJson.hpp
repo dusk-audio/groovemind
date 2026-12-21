@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -69,13 +70,27 @@ public:
 
     float asFloat(float fallback = 0.0f) const noexcept
     {
-        return static_cast<float>(asDouble(static_cast<double>(fallback)));
+        if (type_ == Type::Number && std::isfinite(numVal_))
+        {
+            const double maxF = static_cast<double>(std::numeric_limits<float>::max());
+            if (numVal_ >= -maxF && numVal_ <= maxF)
+                return static_cast<float>(numVal_);
+            return fallback;
+        }
+        if (type_ == Type::Bool) return boolVal_ ? 1.0f : 0.0f;
+        return fallback;
     }
 
     int asInt(int fallback = 0) const noexcept
     {
         if (type_ == Type::Number && std::isfinite(numVal_))
-            return static_cast<int>(numVal_);
+        {
+            const double minI = static_cast<double>(std::numeric_limits<int>::min());
+            const double maxI = static_cast<double>(std::numeric_limits<int>::max());
+            if (numVal_ >= minI && numVal_ <= maxI)
+                return static_cast<int>(numVal_);
+            return fallback;
+        }
         if (type_ == Type::Bool) return boolVal_ ? 1 : 0;
         return fallback;
     }

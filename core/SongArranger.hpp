@@ -97,14 +97,17 @@ public:
 
     void clear() noexcept
     {
-        active_ = false;
+        active_        = false;
         capturedCount_ = 0;
+        originBar_     = 0;
         slotValid_.fill(false);
     }
 
     bool isActive() const noexcept { return active_ && capturedCount_ > 0; }
     int  lengthBars() const noexcept { return lengthBars_; }
     int  capturedBars() const noexcept { return capturedCount_; }
+    int  originBar() const noexcept { return originBar_; }
+    void setOriginBar(int bar) noexcept { originBar_ = std::max(0, bar); }
 
     void setLengthBars(int bars) noexcept
     {
@@ -129,7 +132,43 @@ public:
         capturedCount_ = contiguous;
     }
 
-    void captureSequence(const ComposedBar* srcBars, int numBars) noexcept
+    // Rolling background capture while LiveLoop is inactive:
+    // refreshes an already-captured barIndex in place, appends until full, and
+    // rotates the window once full so enabling LiveLoop always freezes the latest
+    // live groove rather than stale early bars.
+    void pushRollingBar(const ComposedBar& bar) noexcept
+    {
+        for (int i = 0; i < capturedCount_; ++i)
+        {
+            if (bars_[static_cast<size_t>(i)].barIndex == bar.barIndex)
+            {
+                bars_[static_cast<size_t>(i)] = bar;
+                return;
+            }
+        }
+        if (capturedCount_ < lengthBars_)
+        {
+            if (capturedCount_ == 0)
+                originBar_ = std::max(0, bar.barIndex);
+            storeBar(capturedCount_, bar);
+            return;
+        }
+        // Buffer full: rotate left to retain the most recent `lengthBars_` distinct bars.
+        const int span = std::max(1, std::min(lengthBars_, kMaxBars));
+        for (int i = 0; i + 1 < span; ++i)
+        {
+            bars_[static_cast<size_t>(i)]      = bars_[static_cast<size_t>(i + 1)];
+            slotValid_[static_cast<size_t>(i)] = slotValid_[static_cast<size_t>(i + 1)];
+        }
+        bars_[static_cast<size_t>(span - 1)]      = bar;
+        slotValid_[static_cast<size_t>(span - 1)] = true;
+        for (int i = span; i < kMaxBars; ++i)
+            slotValid_[static_cast<size_t>(i)] = false;
+        capturedCount_ = span;
+        originBar_     = std::max(0, bars_[0].barIndex);
+    }
+
+    void captureSequence(const ComposedBar* srcBars, int numBars, int startBar = 0) noexcept
     {
         slotValid_.fill(false);
         const int n = std::clamp(numBars, 0, kMaxBars);
@@ -139,6 +178,7 @@ public:
             slotValid_[static_cast<size_t>(i)] = true;
         }
         capturedCount_ = n;
+        originBar_     = (n > 0) ? std::max(0, startBar) : 0;
         if (n > 0)
         {
             setLengthBars(n);
@@ -153,7 +193,8 @@ public:
     const ComposedBar& getBarForPlayback(int absoluteBar) const noexcept
     {
         const int span = std::max(1, std::min(lengthBars_, capturedCount_));
-        const int slot = ((absoluteBar % span) + span) % span;
+        const int rel  = absoluteBar - originBar_;
+        const int slot = ((rel % span) + span) % span;
         if (slotValid_[static_cast<size_t>(slot)])
             return bars_[static_cast<size_t>(slot)];
         for (int i = 0; i < kMaxBars; ++i)
@@ -177,6 +218,7 @@ private:
     std::array<bool, kMaxBars>        slotValid_{};
     int  lengthBars_    = 2;
     int  capturedCount_ = 0;
+    int  originBar_     = 0;
     bool active_        = false;
 };
 

@@ -76,25 +76,114 @@ bool parseSfzNoteToken(const std::string& token, int& outNote)
     catch (...) { return false; }
 }
 
-// Recursively expand #include directives and collect #define macros (off-thread).
+struct SfzExpandBudget
+{
+    static constexpr int    kMaxDepth         = 8;
+    static constexpr int    kMaxIncludedFiles = 256;
+    static constexpr size_t kMaxExpandedBytes = 8u * 1024u * 1024u; // 8 MiB
+
+    int    includedFiles = 0;
+    size_t expandedBytes = 0;
+    bool   limitExceeded = false;
+    std::string error;
+    std::vector<std::filesystem::path> activeStack;
+};
+
+// Recursively expand #include directives and collect #define macros (off-thread)
+// with explicit cycle detection, file-count cap, and byte-size budget (CWE-400).
 void expandSfzFileRecursive(const std::filesystem::path& filePath,
                             const std::filesystem::path& rootDir,
                             int depth,
                             std::ostringstream& out,
                             std::map<std::string, std::string>& defines,
                             bool& sawOutputOpcode,
-                            bool& sawSmDrumsMarker)
+                            bool& sawSmDrumsMarker,
+                            SfzExpandBudget& budget)
 {
-    if (depth > 8)
+    if (budget.limitExceeded)
         return;
+
+    if (depth > SfzExpandBudget::kMaxDepth)
+    {
+        budget.limitExceeded = true;
+        budget.error = "SFZ #include depth limit exceeded";
+        return;
+    }
+
+    if (budget.includedFiles >= SfzExpandBudget::kMaxIncludedFiles)
+    {
+        budget.limitExceeded = true;
+        budget.error = "SFZ #include total file limit exceeded";
+        return;
+    }
+
+    std::error_code ec;
+    std::filesystem::path canon = std::filesystem::weakly_canonical(filePath, ec);
+    if (ec || canon.empty())
+        canon = filePath.lexically_normal();
+
+    for (const auto& active : budget.activeStack)
+    {
+        if (active == canon)
+        {
+            budget.limitExceeded = true;
+            budget.error = "Cyclic SFZ #include detected: " + filePath.filename().u8string();
+            return;
+        }
+    }
+
+    std::error_code statusEc;
+    const auto fileStatus = std::filesystem::status(filePath, statusEc);
+    if (!std::filesystem::exists(fileStatus))
+        return;
+    if (!std::filesystem::is_regular_file(fileStatus))
+    {
+        budget.limitExceeded = true;
+        budget.error = "SFZ source is not a regular file: " + filePath.filename().u8string();
+        return;
+    }
 
     std::ifstream ifs(filePath);
     if (!ifs.is_open())
         return;
 
+    ++budget.includedFiles;
+    budget.activeStack.push_back(canon);
+    struct StackPop {
+        std::vector<std::filesystem::path>& s;
+        ~StackPop() { s.pop_back(); }
+    } popGuard{ budget.activeStack };
+
     std::string line;
-    while (std::getline(ifs, line))
+    for (;;)
     {
+        if (budget.limitExceeded)
+            return;
+
+        // Bounded line read: a newline-free source (e.g. /dev/zero or an oversized
+        // file) must not allocate beyond the remaining expansion budget.
+        line.clear();
+        bool sawAny = false;
+        char ch = '\0';
+        while (ifs.get(ch))
+        {
+            sawAny = true;
+            if (ch == '\n')
+                break;
+            line.push_back(ch);
+            const size_t remaining = (budget.expandedBytes <= SfzExpandBudget::kMaxExpandedBytes)
+                ? (SfzExpandBudget::kMaxExpandedBytes - budget.expandedBytes)
+                : 0;
+            if (line.size() > remaining)
+            {
+                budget.limitExceeded = true;
+                budget.error = "Expanded SFZ size limit exceeded";
+                return;
+            }
+        }
+        if (!sawAny)
+            break;
+
         // Strip single-line // comments (preserve URLs/paths safely).
         const size_t cpos = line.find("//");
         const std::string code = (cpos != std::string::npos) ? line.substr(0, cpos) : line;
@@ -103,6 +192,13 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
         if (trimmed.empty())
         {
             out << '\n';
+            ++budget.expandedBytes;
+            if (budget.expandedBytes > SfzExpandBudget::kMaxExpandedBytes)
+            {
+                budget.limitExceeded = true;
+                budget.error = "Expanded SFZ size limit exceeded";
+                return;
+            }
             continue;
         }
 
@@ -121,6 +217,13 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
             if (iss >> name >> val)
                 defines[name] = val;
             out << line << '\n';
+            budget.expandedBytes += line.size() + 1;
+            if (budget.expandedBytes > SfzExpandBudget::kMaxExpandedBytes)
+            {
+                budget.limitExceeded = true;
+                budget.error = "Expanded SFZ size limit exceeded";
+                return;
+            }
             continue;
         }
 
@@ -141,10 +244,11 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
             {
                 std::replace(incRel.begin(), incRel.end(), '\\', '/');
                 std::filesystem::path incPath = rootDir / std::filesystem::u8path(incRel);
-                std::error_code ec;
-                if (!std::filesystem::is_regular_file(incPath, ec))
+                std::error_code incEc;
+                if (!std::filesystem::is_regular_file(incPath, incEc))
                     incPath = filePath.parent_path() / std::filesystem::u8path(incRel);
-                expandSfzFileRecursive(incPath, rootDir, depth + 1, out, defines, sawOutputOpcode, sawSmDrumsMarker);
+                expandSfzFileRecursive(incPath, rootDir, depth + 1, out, defines,
+                                       sawOutputOpcode, sawSmDrumsMarker, budget);
                 continue;
             }
         }
@@ -155,6 +259,13 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
             sawOutputOpcode = true;
 
         out << line << '\n';
+        budget.expandedBytes += line.size() + 1;
+        if (budget.expandedBytes > SfzExpandBudget::kMaxExpandedBytes)
+        {
+            budget.limitExceeded = true;
+            budget.error = "Expanded SFZ size limit exceeded";
+            return;
+        }
     }
 }
 
@@ -164,6 +275,52 @@ std::string substituteDefines(const std::string& token, const std::map<std::stri
     if (it != defines.end())
         return it->second;
     return token;
+}
+
+enum class SfzHeaderKind { Other, Global, Master, Group, Region };
+
+// Match an SFZ section header starting at `pos` inside lower-cased text.
+bool matchSfzHeaderAt(const std::string& low, size_t pos, SfzHeaderKind& kind, size_t& headerLen)
+{
+    static constexpr struct { const char* tag; SfzHeaderKind kind; } kHeaders[] = {
+        { "<region>",  SfzHeaderKind::Region  },
+        { "<group>",   SfzHeaderKind::Group   },
+        { "<global>",  SfzHeaderKind::Global  },
+        { "<master>",  SfzHeaderKind::Master  },
+        { "<control>", SfzHeaderKind::Other   },
+        { "<curve>",   SfzHeaderKind::Other   },
+        { "<effect>",  SfzHeaderKind::Other   },
+    };
+    for (const auto& h : kHeaders)
+    {
+        const size_t len = std::char_traits<char>::length(h.tag);
+        if (low.compare(pos, len, h.tag) == 0)
+        {
+            kind = h.kind;
+            headerLen = len;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Strip // comments line-by-line from a single SFZ header block for safe opcode lookup.
+std::string stripLineComments(const std::string& block)
+{
+    std::string out;
+    out.reserve(block.size());
+    size_t i = 0;
+    while (i < block.size())
+    {
+        if (block[i] == '/' && i + 1 < block.size() && block[i + 1] == '/')
+        {
+            while (i < block.size() && block[i] != '\n')
+                ++i;
+            continue;
+        }
+        out.push_back(block[i++]);
+    }
+    return out;
 }
 } // namespace
 
@@ -175,9 +332,17 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
     std::map<std::string, std::string> defines;
     bool sawOutput = false;
     bool sawSmDrums = false;
+    SfzExpandBudget budget{};
 
     const auto rootDir = sfzPath.parent_path();
-    expandSfzFileRecursive(sfzPath, rootDir, 0, expanded, defines, sawOutput, sawSmDrums);
+    expandSfzFileRecursive(sfzPath, rootDir, 0, expanded, defines, sawOutput, sawSmDrums, budget);
+
+    if (budget.limitExceeded)
+    {
+        res.limitExceeded = true;
+        res.errorMessage  = budget.error;
+        return res;
+    }
 
     res.detectedKeymap = (keymapOverride != KitKeymap::Count)
         ? keymapOverride
@@ -192,54 +357,140 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
         return res;
     }
 
-    // Inject output=<bus> onto <group> / <region> blocks based on resolved key/lokey!
-    // Keeps <control>, <curve>, <global>, and relative sample= paths 100% intact.
-    std::istringstream iss(text);
-    std::ostringstream routed;
-    std::string line;
-    enum class Section { None, Control, Global, Master, Group, Region, Curve };
-    Section sec = Section::None;
-
-    while (std::getline(iss, line))
+    // Partition expanded SFZ by <header> boundaries (not line breaks) so both
+    // multi-line kits and single-line `<region> ... <region> ...` layouts receive
+    // output=<bus> strictly inside each owning <group>/<region> section.
+    const std::string lowText = toLowerStr(text);
+    struct HeaderSpan { size_t start; size_t headerEnd; SfzHeaderKind kind; };
+    std::vector<HeaderSpan> spans;
     {
-        const size_t cpos = line.find("//");
-        const std::string code = (cpos != std::string::npos) ? line.substr(0, cpos) : line;
-        const std::string low  = toLowerStr(code);
-
-        if (low.find("<control>") != std::string::npos)      sec = Section::Control;
-        else if (low.find("<global>") != std::string::npos)  sec = Section::Global;
-        else if (low.find("<master>") != std::string::npos)  sec = Section::Master;
-        else if (low.find("<group>") != std::string::npos)   sec = Section::Group;
-        else if (low.find("<region>") != std::string::npos)  sec = Section::Region;
-        else if (low.find("<curve>") != std::string::npos)   sec = Section::Curve;
-
-        routed << line << '\n';
-
-        if (sec == Section::Group || sec == Section::Region)
+        bool inComment = false;
+        for (size_t i = 0; i < text.size(); ++i)
         {
-            // Look for key= or lokey= on this line.
+            if (inComment)
+            {
+                if (text[i] == '\n') inComment = false;
+                continue;
+            }
+            if (text[i] == '/' && i + 1 < text.size() && text[i + 1] == '/')
+            {
+                inComment = true;
+                ++i;
+                continue;
+            }
+            if (text[i] == '<')
+            {
+                SfzHeaderKind kind = SfzHeaderKind::Other;
+                size_t hlen = 0;
+                if (matchSfzHeaderAt(lowText, i, kind, hlen))
+                {
+                    spans.push_back({ i, i + hlen, kind });
+                    i += hlen - 1;
+                }
+            }
+        }
+    }
+
+    std::ostringstream routed;
+    if (spans.empty())
+    {
+        routed << text;
+    }
+    else
+    {
+        // Resolve key=/lokey= inside one section block to its mixer bus.
+        auto resolveSegmentBus = [&](const std::string& segment) -> int
+        {
+            const std::string code = stripLineComments(segment);
+            const std::string low  = toLowerStr(code);
             for (const char* keyTag : { "key=", "lokey=" })
             {
-                const size_t pos = low.find(keyTag);
-                if (pos == std::string::npos)
-                    continue;
-                if (pos > 0 && !std::isspace(static_cast<unsigned char>(low[pos - 1])) && low[pos - 1] != '>')
-                    continue;
-
-                const size_t valStart = pos + std::char_traits<char>::length(keyTag);
-                size_t valEnd = valStart;
-                while (valEnd < code.size() && !std::isspace(static_cast<unsigned char>(code[valEnd])))
-                    ++valEnd;
-                const std::string rawToken = code.substr(valStart, valEnd - valStart);
-                const std::string resolved = substituteDefines(rawToken, defines);
-                int midiNote = -1;
-                if (parseSfzNoteToken(resolved, midiNote))
+                size_t searchPos = 0;
+                while (searchPos < low.size())
                 {
-                    const DrumPiece piece = midiNoteToPiece(midiNote, res.detectedKeymap);
-                    const MixerBus bus = pieceToMixerBus(piece);
-                    routed << "output=" << static_cast<int>(bus) << '\n';
-                    break;
+                    const size_t pos = low.find(keyTag, searchPos);
+                    if (pos == std::string::npos)
+                        break;
+                    searchPos = pos + 1;
+                    if (pos > 0 && !std::isspace(static_cast<unsigned char>(low[pos - 1])) && low[pos - 1] != '>')
+                        continue;
+
+                    const size_t valStart = pos + std::char_traits<char>::length(keyTag);
+                    size_t valEnd = valStart;
+                    while (valEnd < code.size() && !std::isspace(static_cast<unsigned char>(code[valEnd])))
+                        ++valEnd;
+                    const std::string rawToken = code.substr(valStart, valEnd - valStart);
+                    const std::string resolved = substituteDefines(rawToken, defines);
+                    int midiNote = -1;
+                    if (parseSfzNoteToken(resolved, midiNote))
+                    {
+                        const DrumPiece piece = midiNoteToPiece(midiNote, res.detectedKeymap);
+                        return static_cast<int>(pieceToMixerBus(piece));
+                    }
                 }
+            }
+            return -1;
+        };
+
+        routed.write(text.data(), static_cast<std::streamsize>(spans[0].start));
+        // SFZ scopes inherit opcodes: regions inherit from their <group>, groups
+        // inherit from the active <master>, and master inherits from <global>.
+        // A new <global> replaces global state and resets master/group state; a
+        // new <master> replaces master state (inheriting the active global key)
+        // and resets any group scope. Track these separately so keyless regions
+        // still reach the right mixer bus.
+        int globalBus = -1;
+        int masterBus = -1;
+        int groupBus  = -1;
+        for (size_t s = 0; s < spans.size(); ++s)
+        {
+            const size_t segStart = spans[s].start;
+            const size_t segEnd   = (s + 1 < spans.size()) ? spans[s + 1].start : text.size();
+            const std::string seg = text.substr(segStart, segEnd - segStart);
+
+            int injectedBus = -1;
+            if (spans[s].kind == SfzHeaderKind::Global)
+            {
+                globalBus = resolveSegmentBus(seg); // new global replaces global state
+                masterBus = -1;
+                groupBus  = -1;
+            }
+            else if (spans[s].kind == SfzHeaderKind::Master)
+            {
+                const int local = resolveSegmentBus(seg);
+                masterBus = (local >= 0) ? local : globalBus; // replaces prior master
+                groupBus  = -1;
+            }
+            else if (spans[s].kind == SfzHeaderKind::Group)
+            {
+                const int local = resolveSegmentBus(seg);
+                groupBus = (local >= 0) ? local : (masterBus >= 0 ? masterBus : globalBus);
+                injectedBus = groupBus;
+            }
+            else if (spans[s].kind == SfzHeaderKind::Region)
+            {
+                const int local = resolveSegmentBus(seg);
+                injectedBus = (local >= 0) ? local
+                            : (groupBus >= 0 ? groupBus : (masterBus >= 0 ? masterBus : globalBus));
+            }
+
+            if (injectedBus >= 0)
+            {
+                // Insert output=<bus> immediately after the section header token so it
+                // can never be swallowed by a trailing // comment on the region line,
+                // and remains inside this section's own header/region block.
+                const size_t rest = spans[s].headerEnd - segStart;
+                routed.write(seg.data(), static_cast<std::streamsize>(rest));
+                routed << " output=" << injectedBus;
+                if (rest < seg.size()
+                    && !std::isspace(static_cast<unsigned char>(seg[rest])))
+                    routed << ' ';
+                if (rest < seg.size())
+                    routed.write(seg.data() + rest, static_cast<std::streamsize>(seg.size() - rest));
+            }
+            else
+            {
+                routed << seg;
             }
         }
     }
@@ -261,9 +512,12 @@ SfzDrumSampler::~SfzDrumSampler()
     loadGeneration_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(workerMutex_);
-        if (loaderThread_.joinable())
-            loaderThread_.join();
+        workerStop_     = true;
+        hasPendingLoad_ = false;
     }
+    workerCv_.notify_all();
+    if (loaderThread_.joinable())
+        loaderThread_.join();
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
     sfizz_synth_t* old = activeSfizz_;
@@ -331,8 +585,14 @@ void SfzDrumSampler::reset() noexcept
     for (auto& v : synthVoices_)
         v.active = false;
 
+    accumEventCount_ = 0;
+
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    queuedEventCount_ = 0;
+    // Audio-thread-owned invalidation: bump the synth generation so the next
+    // render/trigger call clears stale queued events, and request that any
+    // sounding SFZ voices be silenced on the render thread.
+    activeSynthGen_.fetch_add(1, std::memory_order_release);
+    pendingSynthSilence_.store(true, std::memory_order_release);
 #endif
     telemetryActiveVoices_.store(0, std::memory_order_relaxed);
     telemetryCymbalWash_.store(0.0f, std::memory_order_relaxed);
@@ -342,16 +602,46 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
                                      KitKeymap keymapOverride,
                                      std::string* errorOut)
 {
+    const uint64_t gen = loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return loadSfzFileInternal(sfzPath, keymapOverride, gen, false, errorOut);
+}
+
+bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
+                                         KitKeymap keymapOverride,
+                                         uint64_t expectedGen,
+                                         bool enforceGen,
+                                         std::string* errorOut)
+{
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     std::error_code ec;
     if (!std::filesystem::is_regular_file(sfzPath, ec))
     {
         const std::string err = "SFZ file not found: " + sfzPath.u8string();
         if (errorOut) *errorOut = err;
-        std::lock_guard<std::mutex> lock(metadataMutex_);
-        lastError_ = err;
+        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
+        {
+            std::lock_guard<std::mutex> lock(metadataMutex_);
+            lastError_ = err;
+        }
         return false;
     }
+
+    const std::string pathUtf8 = sfzPath.u8string();
+    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride);
+    if (prep.limitExceeded)
+    {
+        const std::string err = !prep.errorMessage.empty() ? prep.errorMessage : "SFZ preprocessing limit exceeded";
+        if (errorOut) *errorOut = err;
+        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
+        {
+            std::lock_guard<std::mutex> lock(metadataMutex_);
+            lastError_ = err;
+        }
+        return false;
+    }
+
+    if (enforceGen && loadGeneration_.load(std::memory_order_acquire) != expectedGen)
+        return false;
 
     sfizz_synth_t* fresh = sfizz_create_synth();
     if (fresh == nullptr)
@@ -366,9 +656,6 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
     sfizz_set_sample_rate(fresh, static_cast<float>(configuredSr));
     sfizz_set_samples_per_block(fresh, configuredBs);
     sfizz_set_num_voices(fresh, 64);
-
-    const std::string pathUtf8 = sfzPath.u8string();
-    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride);
 
     bool ok = false;
     bool autoRouted = false;
@@ -396,14 +683,24 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
         sfizz_free(fresh);
         const std::string err = "No playable SFZ regions found in " + sfzPath.filename().u8string();
         if (errorOut) *errorOut = err;
-        std::lock_guard<std::mutex> lock(metadataMutex_);
-        lastError_ = err;
+        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
+        {
+            std::lock_guard<std::mutex> lock(metadataMutex_);
+            lastError_ = err;
+        }
         return false;
     }
 
-    // Atomic pointer swap: re-check sample rate / block size under the swap lock
-    // in case prepare() updated them while this SFZ was loading off-thread!
+    // Atomic pointer swap: check generation and re-sync sample rate / block size
+    // under the swap lock. Never touch audio-thread queuedEventCount_ here —
+    // increment activeSynthGen_ so the audio thread invalidates its queue cleanly.
     while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
+    if (enforceGen && loadGeneration_.load(std::memory_order_acquire) != expectedGen)
+    {
+        sfizzSwapLock_.clear(std::memory_order_release);
+        sfizz_free(fresh);
+        return false;
+    }
     const double curSr = sampleRate_.load(std::memory_order_acquire);
     const int    curBs = maxBlockSize_.load(std::memory_order_acquire);
     if (curSr != configuredSr)
@@ -412,7 +709,7 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
         sfizz_set_samples_per_block(fresh, curBs);
     sfizz_synth_t* previous = activeSfizz_;
     activeSfizz_ = fresh;
-    queuedEventCount_ = 0;
+    activeSynthGen_.fetch_add(1, std::memory_order_release);
     sfizzLoaded_.store(true, std::memory_order_release);
     sfizzHasRoomBus_.store(prep.hasRoomBus, std::memory_order_relaxed);
     sfizzAutoMultiOut_.store(autoRouted, std::memory_order_relaxed);
@@ -425,17 +722,22 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
 
     {
         std::lock_guard<std::mutex> lock(metadataMutex_);
-        std::string label = sfzPath.stem().u8string();
-        std::replace(label.begin(), label.end(), '_', ' ');
-        loadedKitName_    = label;
-        loadedKitPath_    = pathUtf8;
-        requestedKitPath_ = pathUtf8;
-        lastError_.clear();
+        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
+        {
+            std::string label = sfzPath.stem().u8string();
+            std::replace(label.begin(), label.end(), '_', ' ');
+            loadedKitName_    = label;
+            loadedKitPath_    = pathUtf8;
+            requestedKitPath_ = pathUtf8;
+            lastError_.clear();
+        }
     }
     return true;
 #else
     (void)sfzPath;
     (void)keymapOverride;
+    (void)expectedGen;
+    (void)enforceGen;
     const std::string err = "dusk-fizz SFZ backend was not enabled in this build";
     if (errorOut) *errorOut = err;
     std::lock_guard<std::mutex> lock(metadataMutex_);
@@ -444,44 +746,74 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
 #endif
 }
 
-void SfzDrumSampler::loadSfzFileAsync(const std::filesystem::path& sfzPath, KitKeymap keymapOverride)
+void SfzDrumSampler::workerLoop()
 {
-    const uint64_t gen = loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
-
-    std::lock_guard<std::mutex> lock(workerMutex_);
-    if (loaderThread_.joinable())
-        loaderThread_.join();
-
-    loadingInProgress_.store(true, std::memory_order_release);
+    for (;;)
     {
-        std::lock_guard<std::mutex> mlock(metadataMutex_);
-        requestedKitPath_ = sfzPath.u8string();
-    }
+        std::filesystem::path path;
+        KitKeymap keymap = KitKeymap::Count;
+        uint64_t gen = 0;
 
-    loaderThread_ = std::thread([this, sfzPath, keymapOverride, gen]() {
+        {
+            std::unique_lock<std::mutex> lock(workerMutex_);
+            workerCv_.wait(lock, [this]() { return workerStop_ || hasPendingLoad_; });
+            if (workerStop_)
+                return;
+            path           = std::move(pendingPath_);
+            keymap         = pendingKeymap_;
+            gen            = pendingGen_;
+            hasPendingLoad_ = false;
+        }
+
         if (loadGeneration_.load(std::memory_order_acquire) != gen)
-            return;
+            continue;
+
         std::string err;
-        const bool ok = loadSfzFileSync(sfzPath, keymapOverride, &err);
+        const bool ok = loadSfzFileInternal(path, keymap, gen, true, &err);
         if (loadGeneration_.load(std::memory_order_acquire) == gen)
         {
             if (!ok)
             {
                 std::lock_guard<std::mutex> mlock(metadataMutex_);
-                requestedKitPath_ = loadedKitPath_;
+                if (loadGeneration_.load(std::memory_order_acquire) == gen)
+                    requestedKitPath_ = loadedKitPath_;
             }
             loadingInProgress_.store(false, std::memory_order_release);
         }
-    });
+    }
+}
+
+void SfzDrumSampler::loadSfzFileAsync(const std::filesystem::path& sfzPath, KitKeymap keymapOverride)
+{
+    // Non-blocking replacement handoff onto a persistent background worker:
+    // selecting Kit B while Kit A is loading never joins/blocks the caller.
+    const uint64_t gen = loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    {
+        std::lock_guard<std::mutex> mlock(metadataMutex_);
+        requestedKitPath_ = sfzPath.u8string();
+    }
+    loadingInProgress_.store(true, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> lock(workerMutex_);
+        pendingPath_    = sfzPath;
+        pendingKeymap_  = keymapOverride;
+        pendingGen_     = gen;
+        hasPendingLoad_ = true;
+        if (!loaderThread_.joinable())
+            loaderThread_ = std::thread(&SfzDrumSampler::workerLoop, this);
+    }
+    workerCv_.notify_one();
 }
 
 void SfzDrumSampler::unloadSfzKit()
 {
+    // Non-blocking cancellation of any pending or in-flight load.
     loadGeneration_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(workerMutex_);
-        if (loaderThread_.joinable())
-            loaderThread_.join();
+        hasPendingLoad_ = false;
     }
     loadingInProgress_.store(false, std::memory_order_release);
 
@@ -489,7 +821,7 @@ void SfzDrumSampler::unloadSfzKit()
     while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
     sfizz_synth_t* prev = activeSfizz_;
     activeSfizz_ = nullptr;
-    queuedEventCount_ = 0;
+    activeSynthGen_.fetch_add(1, std::memory_order_release);
     sfizzLoaded_.store(false, std::memory_order_release);
     sfizzRegionCount_.store(0, std::memory_order_relaxed);
     sfizzAutoMultiOut_.store(false, std::memory_order_relaxed);
@@ -582,48 +914,24 @@ void SfzDrumSampler::triggerHit(DrumPiece piece, float velocity, Limb limb, int 
     const int safeDelay = std::clamp(delaySamples, 0, std::max(0, maxBlockSize_.load(std::memory_order_relaxed) - 1));
     const DynamicDecision dyn = computeDynamicLayer(piece, clampedVel, limb, safeDelay);
 
-    const MixerBus bus = pieceToMixerBus(piece);
-    busCompGain_[static_cast<size_t>(bus)] = dyn.compensatingGain;
-
-    // Trigger drum-type accumulation envelopes on strike.
-    const float accum = accumulationAmt_.load(std::memory_order_relaxed);
-    const DrumFamily fam = pieceToFamily(piece);
-    if (accum > 0.01f)
+    // Defer bus gain scaling & drum-type accumulation envelope updates to the exact
+    // scheduled sample offset `safeDelay` inside applyDrumAccumulation().
+    if (accumEventCount_ < kMaxAccumEvents)
     {
-        if (fam == DrumFamily::Kick)
-        {
-            // Briefly duck pre-existing sub-bass tail on beater impact.
-            kickDuckEnv_ = std::min(kickDuckEnv_, 1.0f - 0.55f * accum * clampedVel);
-            snareWireSympathy_ = std::min(1.0f, snareWireSympathy_ + 0.14f * clampedVel * accum);
-        }
-        else if (fam == DrumFamily::Snare)
-        {
-            // Re-strike head damping: damp ringing snare head momentarily before new hit.
-            snareRestrikeEnv_ = std::min(snareRestrikeEnv_, 1.0f - 0.34f * accum);
-        }
-        else if (fam == DrumFamily::Tom)
-        {
-            tomRestrikeEnv_ = std::min(tomRestrikeEnv_, 1.0f - 0.38f * accum);
-            snareWireSympathy_ = std::min(1.0f, snareWireSympathy_ + 0.18f * clampedVel * accum);
-        }
-        else if (fam == DrumFamily::Cymbal || piece == DrumPiece::HiHatOpen)
-        {
-            // Build up metallic cymbal wash energy organically.
-            cymbalWashEnergy_ = std::min(1.0f, cymbalWashEnergy_ + 0.32f * clampedVel * accum);
-        }
-
-        if (piece == DrumPiece::HiHatClosed || piece == DrumPiece::HiHatPedal)
-        {
-            // Smooth hi-hat choke dip.
-            hiHatChokeGain_ = 0.25f;
-        }
-        else if (piece == DrumPiece::HiHatOpen)
-        {
-            hiHatChokeGain_ = 1.0f;
-        }
+        auto& ae = accumEvents_[static_cast<size_t>(accumEventCount_++)];
+        ae.delay    = safeDelay;
+        ae.piece    = piece;
+        ae.velocity = clampedVel;
+        ae.compGain = dyn.compensatingGain;
     }
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const uint64_t curGen = activeSynthGen_.load(std::memory_order_acquire);
+    if (audioSeenSynthGen_ != curGen)
+    {
+        queuedEventCount_  = 0;
+        audioSeenSynthGen_ = curGen;
+    }
     if (sfizzLoaded_.load(std::memory_order_acquire))
     {
         if (queuedEventCount_ < kMaxQueuedEvents)
@@ -655,13 +963,17 @@ void SfzDrumSampler::triggerSynthVoice(DrumPiece piece,
                                        float intendedVel,
                                        int delaySamples) noexcept
 {
-    // Hi-hat choke group: closed/pedal hat smoothly chokes open hat voices.
+    // Hi-hat choke group: schedule open-hat choke at the exact closed/pedal hit offset.
     if (piece == DrumPiece::HiHatClosed || piece == DrumPiece::HiHatPedal)
     {
+        const int chokeAt = std::max(0, delaySamples);
         for (auto& v : synthVoices_)
         {
-            if (v.active && v.piece == DrumPiece::HiHatOpen)
-                v.choking = true;
+            if (v.active && v.piece == DrumPiece::HiHatOpen && !v.choking)
+            {
+                if (v.chokeDelayLeft < 0 || chokeAt < v.chokeDelayLeft)
+                    v.chokeDelayLeft = chokeAt;
+            }
         }
     }
 
@@ -757,6 +1069,18 @@ void SfzDrumSampler::renderSynthVoices(float* const busL[kNumMixerBuses],
 
         for (int n = 0; n < numFrames; ++n)
         {
+            if (v.chokeDelayLeft >= 0)
+            {
+                if (v.chokeDelayLeft == 0)
+                {
+                    v.choking        = true;
+                    v.chokeDelayLeft = -1;
+                }
+                else
+                {
+                    --v.chokeDelayLeft;
+                }
+            }
             if (v.delayLeft > 0)
             {
                 --v.delayLeft;
@@ -937,8 +1261,52 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
     const int washTap1 = std::clamp(static_cast<int>(211.0f * srScale), 32, kWashBufSize - 2);
     const int washTap2 = std::clamp(static_cast<int>(547.0f * srScale), 32, kWashBufSize - 2);
 
+    // Sort scheduled accumulation events by sample offset so each hit applies
+    // its bus gain & envelope update at its exact strike frame (zero pre-attack artifacts).
+    if (accumEventCount_ > 1)
+    {
+        stableInsertionSort(accumEvents_.begin(), accumEvents_.begin() + accumEventCount_,
+                            [](const ScheduledAccumEvent& a, const ScheduledAccumEvent& b) {
+                                return a.delay < b.delay;
+                            });
+    }
+    int accumCursor = 0;
+
     for (int n = 0; n < numFrames; ++n)
     {
+        while (accumCursor < accumEventCount_ && accumEvents_[static_cast<size_t>(accumCursor)].delay <= n)
+        {
+            const auto& ae = accumEvents_[static_cast<size_t>(accumCursor++)];
+            const MixerBus bus = pieceToMixerBus(ae.piece);
+            busCompGain_[static_cast<size_t>(bus)] = ae.compGain;
+            if (accum > 0.01f)
+            {
+                const DrumFamily fam = pieceToFamily(ae.piece);
+                if (fam == DrumFamily::Kick)
+                {
+                    kickDuckEnv_ = std::min(kickDuckEnv_, 1.0f - 0.55f * accum * ae.velocity);
+                    snareWireSympathy_ = std::min(1.0f, snareWireSympathy_ + 0.14f * ae.velocity * accum);
+                }
+                else if (fam == DrumFamily::Snare)
+                {
+                    snareRestrikeEnv_ = std::min(snareRestrikeEnv_, 1.0f - 0.34f * accum);
+                }
+                else if (fam == DrumFamily::Tom)
+                {
+                    tomRestrikeEnv_ = std::min(tomRestrikeEnv_, 1.0f - 0.38f * accum);
+                    snareWireSympathy_ = std::min(1.0f, snareWireSympathy_ + 0.18f * ae.velocity * accum);
+                }
+                else if (fam == DrumFamily::Cymbal || ae.piece == DrumPiece::HiHatOpen)
+                {
+                    cymbalWashEnergy_ = std::min(1.0f, cymbalWashEnergy_ + 0.32f * ae.velocity * accum);
+                }
+
+                if (ae.piece == DrumPiece::HiHatClosed || ae.piece == DrumPiece::HiHatPedal)
+                    hiHatChokeGain_ = 0.25f;
+                else if (ae.piece == DrumPiece::HiHatOpen)
+                    hiHatChokeGain_ = 1.0f;
+            }
+        }
         // Recover per-bus dynamic layer compensating gains gently toward 1.0.
         // 1. Kick sub-bass (<120 Hz) membrane re-strike ducking on rapid double kicks.
         {
@@ -1054,6 +1422,7 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
         }
     }
 
+    accumEventCount_ = 0;
     telemetryCymbalWash_.store(cymbalWashEnergy_, std::memory_order_relaxed);
 }
 
@@ -1079,6 +1448,14 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
         // Non-blocking try-lock matching Dusk Studio's RT render guard.
         if (!sfizzSwapLock_.test_and_set(std::memory_order_acquire))
         {
+            const uint64_t curGen = activeSynthGen_.load(std::memory_order_acquire);
+            if (audioSeenSynthGen_ != curGen)
+            {
+                queuedEventCount_  = 0;
+                audioSeenSynthGen_ = curGen;
+            }
+            if (pendingSynthSilence_.exchange(false, std::memory_order_acq_rel) && activeSfizz_ != nullptr)
+                sfizz_all_sound_off(activeSfizz_);
             if (activeSfizz_ != nullptr && numFrames <= maxBlockSize_.load(std::memory_order_acquire))
             {
                 // Dispatch delay-ordered queued events into dusk-fizz.
@@ -1114,6 +1491,7 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
         {
             // Swap in flight for ~1 us: drop queued events cleanly and output silence for 1 block.
             queuedEventCount_ = 0;
+            accumEventCount_  = 0;
             sampleClock_ += numFrames;
             return;
         }

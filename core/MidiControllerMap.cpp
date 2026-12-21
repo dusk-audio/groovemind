@@ -115,12 +115,18 @@ MidiCcAction MidiControllerMap::handleIncomingCc(uint8_t cc, uint8_t value) noex
 
     lastCc_.store(static_cast<int>(cc), std::memory_order_relaxed);
 
-    const int16_t armed = learnTarget_.load(std::memory_order_acquire);
+    int16_t armed = learnTarget_.load(std::memory_order_acquire);
     if (armed >= 0 && armed < kNumMidiTargets)
     {
         const auto target = static_cast<MidiControlTarget>(armed);
         assign(cc, target);
-        learnTarget_.store(static_cast<int16_t>(MidiControlTarget::None), std::memory_order_release);
+        // Clear learnTarget_ only if it still equals the captured target so a
+        // concurrent startLearn(otherTarget) from the UI thread is never dropped.
+        int16_t expected = armed;
+        learnTarget_.compare_exchange_strong(expected,
+                                             static_cast<int16_t>(MidiControlTarget::None),
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_relaxed);
         action.target    = target;
         action.normValue = static_cast<float>(std::min<uint8_t>(value, 127)) / 127.0f;
         return action;

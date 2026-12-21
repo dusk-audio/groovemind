@@ -70,7 +70,8 @@ public:
                                    const DrummerLibrary& drummers,
                                    const FeelEngine& feelEngine,
                                    const UserBarEditSet* userEdits,
-                                   ComposedBar& outBar) const noexcept;
+                                   ComposedBar& outBar,
+                                   const LimbBoundaryState* prevBarBoundary = nullptr) const noexcept;
 
 private:
     void generateGrooveLayer(const CompositionContext& ctx,

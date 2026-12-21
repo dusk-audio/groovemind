@@ -299,10 +299,12 @@ inline void loadEmbeddedCrispFontSets(const EmbeddedFontRequest* requests, int r
         if (fit.fits)
             break;
 
-        // Every request is down to a single face and it still does not fit: stop
-        // rather than loop forever. Text will be broken, but so would any other
-        // outcome on a context this small, and the caller can report it.
-        if (dropped >= largestCount - 1)
+        // Every request is down to a single face at 1x oversampling and it still
+        // does not fit: stop rather than loop forever. Text will be broken, but so
+        // would any other outcome on a context this small, and the caller can
+        // report it. The 1x attempt always runs before this check so a single-size
+        // request still gets its documented oversampling fallback.
+        if (oversample == 1 && dropped >= largestCount - 1)
             break;
     }
 

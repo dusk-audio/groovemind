@@ -161,6 +161,11 @@ ArrangerBarDecision SongArranger::evaluateBar(int absoluteBar) const noexcept
 
     const int barsRemaining = out.partTotalBars - barInPart; // 1 on final bar
 
+    // Post-repetition-fill downbeat crash applies even on the final bar of a part
+    // (e.g. a 5-bar part with repetitionFillEvery=4 has a fill on bar 3 -> crash on bar 4).
+    if (cur.repetitionFillEvery >= 2 && barInPart > 0 && (barInPart % cur.repetitionFillEvery) == 0)
+        out.crashOnDownbeat = true;
+
     // 1. Transition fill at the end of the part.
     if (cur.transitionFill)
     {
@@ -175,7 +180,7 @@ ArrangerBarDecision SongArranger::evaluateBar(int absoluteBar) const noexcept
         }
     }
 
-    // 2. Repetition fill inside long sections (e.g., every 4 or 8 bars, excluding the final transition bar).
+    // 2. Repetition fill inside long sections (e.g., every 4 or 8 bars, excluding the final bar).
     if (cur.repetitionFillEvery >= 2 && barsRemaining > 1)
     {
         if (((barInPart + 1) % cur.repetitionFillEvery) == 0)
@@ -184,10 +189,6 @@ ArrangerBarDecision SongArranger::evaluateBar(int absoluteBar) const noexcept
             out.fillLengthBeats = cur.repetitionFillBeats;
             out.fillBarOffset   = 0;
             out.fillIntensity   = cur.repetitionIntensity;
-        }
-        else if (barInPart > 0 && (barInPart % cur.repetitionFillEvery) == 0)
-        {
-            out.crashOnDownbeat = true;
         }
     }
 

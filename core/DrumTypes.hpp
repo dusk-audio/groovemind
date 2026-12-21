@@ -163,7 +163,7 @@ static constexpr std::array<DrumPieceInfo, kNumDrumPieces> kDrumPieceInfo = {{
     { DrumPiece::Crash2,         "Crash Right",     "CR2", DrumFamily::Cymbal, BUS_OVERHEADS, 57, 57, 0, true,  false, {  0.54f, 1.26f,  0.72f }, 0.24f, 0.01f },
     { DrumPiece::Ride,           "Ride",            "RDE", DrumFamily::Cymbal, BUS_OVERHEADS, 51, 62, 0, true,  false, {  0.56f, 1.06f,  0.44f }, 0.26f, 0.01f },
     { DrumPiece::RideBell,       "Ride Bell",       "BEL", DrumFamily::Cymbal, BUS_OVERHEADS, 53, 63, 0, true,  false, {  0.56f, 1.08f,  0.44f }, 0.09f, 0.03f },
-    { DrumPiece::AuxPerc,        "Aux / Perc",      "PRC", DrumFamily::Perc,   BUS_AUX_PERC,  54, 54, 0, false, false, { -0.58f, 0.84f,  0.14f }, 0.13f, 0.06f },
+    { DrumPiece::AuxPerc,        "Aux / Perc",      "PRC", DrumFamily::Perc,   BUS_AUX_PERC,  54, 70, 0, false, false, { -0.58f, 0.84f,  0.14f }, 0.13f, 0.06f },
 }};
 
 inline const DrumPieceInfo& getPieceInfo(DrumPiece p) noexcept

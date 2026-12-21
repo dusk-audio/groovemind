@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -146,6 +147,9 @@ struct EngineCommand
     float             f2   = 0.0f;
     UserLimbEdit      limbEdit{};
     SongPart          songPart{};
+    // Workstation-state generation at submission time so commands queued before
+    // a project restore are discarded instead of being applied on top of it.
+    uint64_t          workstationGen = 0;
 };
 
 struct EngineTelemetrySnapshot
@@ -199,7 +203,12 @@ public:
     void  triggerManualFill() noexcept;
 
     // Lock-free UI -> RT command submission.
-    bool postCommand(const EngineCommand& cmd) noexcept { return cmdQueue_.push(cmd); }
+    bool postCommand(const EngineCommand& cmd) noexcept
+    {
+        EngineCommand stamped = cmd;
+        stamped.workstationGen = pendingRtStateGen_.load(std::memory_order_acquire);
+        return cmdQueue_.push(stamped);
+    }
 
     // Direct RT-safe MIDI input handlers (called from DAF run()).
     void handleIncomingMidiNote(uint8_t note, uint8_t velocity, int delaySamples) noexcept;
@@ -227,6 +236,13 @@ public:
     std::vector<uint8_t> exportCurrentBarMidi() const;
     std::vector<uint8_t> exportLiveLoopMidi() const;
     std::vector<uint8_t> exportArrangementMidi() const;
+
+    // Versioned non-RT workstation state persistence (Arranger parts, Limb Edits,
+    // captured LiveLoop, Mixer channels & delay, MIDI CC map, Feel & Layer flags,
+    // and expansion Style/Drummer selections). Validates completely into temporaries
+    // before committing atomically (lifecycle- & RT-safe).
+    std::string serializeWorkstationStateJson() const;
+    bool        applyWorkstationStateJson(const std::string& jsonText);
 
     // Direct access to thread-safe / non-RT subsystems.
     StyleLibrary&       styles() noexcept       { return styles_; }
@@ -258,6 +274,10 @@ private:
     void applyMidiCcAction(const MidiCcAction& action) noexcept;
     CompositionContext buildContextForBar(int barIndex, double bpm, ArrangerBarDecision& outArrDec) const noexcept;
     CompositionContext buildExportBaseContext(double bpm) const noexcept;
+    ComposedBar applyUserEditsToLiveLoopBar(const ComposedBar& baseBar,
+                                            const UserBarEditSet& edits,
+                                            double bpm,
+                                            const LimbBoundaryState* prevBoundary = nullptr) const noexcept;
     void ensureBarComposed(int barIndex, double bpm) noexcept;
     void publishDisplayBar(const ComposedBar& bar) noexcept;
     void publishArrangerSnapshot() noexcept;
@@ -304,15 +324,20 @@ private:
     double   lastBlockEndPpq_      = -1.0;
     double   lastKnownBpm_         = 120.0;
     int      composedBarIndex_     = -1;
-    bool     barDirty_             = true;
+    std::atomic<bool> barDirty_{ true };
     std::atomic<uint32_t> variationSeed_{ 1u };
-    bool     manualFillPending_    = false;
+    std::atomic<bool> manualFillPending_{ false };
     int      lastBarTriggeredFill_ = -100;
     bool     prevBarWasFill_       = false;
     int      barsSinceAutoFill_    = 0;
     ComposedBar currentBar_{};
     ArrangerBarDecision currentArrDec_{};
     LimbSimulationStats lastLimbStats_{};
+    LimbBoundaryState   prevBarBoundary_{};
+    bool                hasPrevBarBoundary_ = false;
+    LimbBoundaryState   currentIncomingBoundary_{};
+    bool                hasCurrentIncomingBoundary_ = false;
+    LimbSimulator       liveLoopLimbSim_{};
 
     // Pending MIDI note-offs (fixed capacity, RT-safe).
     struct PendingNoteOff
@@ -332,6 +357,21 @@ private:
     TripleBuffer<SongArranger>   publishedArranger_{};
     TripleBuffer<UserBarEditSet> publishedEdits_{};
     TripleBuffer<LiveLoopBuffer> publishedLiveLoop_{};
+
+    // Non-RT -> RT atomic state handoff for project reload (validate-then-commit,
+    // wait-free pickup on audio thread, immediate deterministic readback via getState).
+    struct RestoredRtState
+    {
+        uint64_t       gen = 0; // generation carried with this snapshot
+        SongArranger   arranger{};
+        UserBarEditSet userEdits{};
+        LiveLoopBuffer liveLoop{};
+    };
+    TripleBuffer<RestoredRtState> inboundRtState_{};
+    std::atomic<uint64_t>         pendingRtStateGen_{ 0 };
+    std::atomic<uint64_t>         appliedRtStateGen_{ 0 };
+    mutable std::mutex            stateRestoreMutex_;
+    RestoredRtState               cachedRestoredRtState_{};
 
     // Relaxed atomic telemetry for 3D Kit & UI status bar.
     std::atomic<bool>   telPlaying_{ false };

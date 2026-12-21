@@ -49,9 +49,11 @@ void AudioAnalyzer::reset() noexcept
     energyHistory_.fill(0.0f);
     energyHistoryIndex_ = 0;
 
-    prevEnergy_        = 0.0f;
-    onsetCount_        = 0;
-    samplesSinceReset_ = 0;
+    prevEnergy_         = 0.0f;
+    onsetActive_        = false;
+    onsetCount_         = 0;
+    samplesSinceReset_  = 0;
+    totalWarmupSamples_ = 0;
 
     lowpassState_      = 0.0f;
     bandpassLowState_  = 0.0f;
@@ -135,16 +137,19 @@ void AudioAnalyzer::processBlock(const float* leftChannel, const float* rightCha
         analyzeSpectrum(monoDst, chunk);
         detectSectionChanges();
 
-        samplesSinceReset_    += chunk;
-        samplesSinceLastFill_ += chunk;
-        offset                += chunk;
+        const int warmupCap = static_cast<int>(sampleRate_ * 2.0);
+        samplesSinceReset_ += chunk;
+        totalWarmupSamples_ = std::min(warmupCap, totalWarmupSamples_ + chunk);
+        if (samplesSinceLastFill_ <= minFillIntervalSamples_)
+            samplesSinceLastFill_ = std::min(minFillIntervalSamples_ + 1, samplesSinceLastFill_ + chunk);
+        offset += chunk;
     }
 
     trackBeats(hostPositionBeats);
 
     const float signalPresence = currentAnalysis_.smoothedEnergy > 0.01f ? 1.0f : 0.0f;
     const float timeConfidence = std::min(
-        1.0f, static_cast<float>(samplesSinceReset_) / static_cast<float>(sampleRate_ * 2.0));
+        1.0f, static_cast<float>(totalWarmupSamples_) / static_cast<float>(sampleRate_ * 2.0));
     currentAnalysis_.confidence = signalPresence * timeConfidence;
     currentAnalysis_.isActive   = currentAnalysis_.smoothedEnergy > 0.01f;
 }
@@ -193,8 +198,15 @@ void AudioAnalyzer::detectOnsets(const float* monoData, int numSamples) noexcept
     blockEnergy /= static_cast<float>(numSamples);
 
     const float energyDelta = blockEnergy - prevEnergy_;
-    if (energyDelta > onsetThreshold_ && blockEnergy > 0.02f)
+    if (!onsetActive_ && energyDelta > onsetThreshold_ && blockEnergy > 0.02f)
+    {
         ++onsetCount_;
+        onsetActive_ = true;
+    }
+    else if (onsetActive_ && (energyDelta <= onsetThreshold_ * 0.5f || blockEnergy <= 0.015f))
+    {
+        onsetActive_ = false;
+    }
 
     prevEnergy_ = prevEnergy_ * 0.9f + blockEnergy * 0.1f;
 

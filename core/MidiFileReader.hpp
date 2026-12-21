@@ -92,6 +92,7 @@ public:
         tempoMap.push_back({ 0, 500000u }); // Default 120 BPM
 
         std::vector<std::vector<RawNoteEvent>> trackNotes;
+        std::vector<uint64_t>                  trackEndTicks;
         size_t pos = 8 + headerLen;
         size_t globalOrder = 0;
 
@@ -116,6 +117,7 @@ public:
             const size_t trackEnd = pos + trackLen;
             size_t cur = pos;
             uint64_t absTick = 0;
+            uint64_t endOfTrackTick = 0;
             uint8_t runningStatus = 0;
             std::vector<RawNoteEvent> notes;
 
@@ -160,7 +162,10 @@ public:
                     }
                     cur += metaLen;
                     if (metaType == 0x2Fu) // End of track
+                    {
+                        endOfTrackTick = absTick;
                         break;
+                    }
                 }
                 else if (status == 0xF0u || status == 0xF7u) // SysEx
                 {
@@ -187,7 +192,10 @@ public:
             }
 
             if (!notes.empty())
+            {
                 trackNotes.push_back(std::move(notes));
+                trackEndTicks.push_back(endOfTrackTick);
+            }
 
             pos = trackEnd;
         }
@@ -247,7 +255,10 @@ public:
                 maxSec = sec;
             outEvents.push_back({ sec, ev.status, ev.note, ev.velocity });
         }
-        outLastTimeSeconds = maxSec;
+        // Preserve trailing empty bars: End-of-Track establishes the exported
+        // timeline end, so the reported duration is at least the EOT position.
+        const double eotSec = trackEndTicks.empty() ? 0.0 : tickToSeconds(trackEndTicks.front());
+        outLastTimeSeconds = std::max(maxSec, eotSec);
         return !outEvents.empty();
     }
 

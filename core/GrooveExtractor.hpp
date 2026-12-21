@@ -87,7 +87,7 @@ private:
 
     std::array<float, ExtractedGroove::SLOTS_PER_BAR> accumulatedTimingOffsets_{};
     std::array<float, ExtractedGroove::SLOTS_PER_BAR> accumulatedVelocities_{};
-    std::array<int, ExtractedGroove::SLOTS_PER_BAR>   slotHitCounts_{};
+    std::array<float, ExtractedGroove::SLOTS_PER_BAR> slotHitCounts_{};
 
     ExtractedGroove extractedGroove_;
 };

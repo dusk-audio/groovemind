@@ -174,6 +174,7 @@ protected:
         const auto path = std::filesystem::u8path(filename);
         if (browserAction_ == BrowserAction::LoadSfz)
         {
+            setState("kit_keymap", "auto");
             setState("sfz_kit_path", filename);
             statusMessage_ = "Loading SFZ kit: " + path.filename().u8string();
         }
@@ -242,6 +243,7 @@ protected:
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoScrollbar);
 
+        ImGui::BeginDisabled(showSupporters_);
         drawHeaderBar(eng, tel, sfzTel);
 
         ImGui::Spacing();
@@ -284,6 +286,8 @@ protected:
 
         drawFooterBar(tel, sfzTel);
         drawFallbackMidiSaveModal();
+        drawFallbackSfzLoadModal();
+        ImGui::EndDisabled();
 
         duskdaf::drawSupportersOverlay(panel_, ImGui::GetWindowDrawList(),
                                        kDesignW, kDesignH, showSupporters_,
@@ -345,6 +349,60 @@ private:
         const std::string full = (dir / defaultFileName).u8string();
         std::snprintf(fallbackSavePath_.data(), fallbackSavePath_.size(), "%s", full.c_str());
         openFallbackSaveModal_ = true;
+    }
+
+    void openSfzLoadDialog()
+    {
+        browserAction_ = BrowserAction::LoadSfz;
+       #if DAF_UI_FILE_BROWSER
+        FileBrowserOptions opts;
+        opts.saving = false;
+        opts.title  = "Load SFZ Drum Kit";
+        if (openFileBrowser(opts))
+            return;
+       #endif
+        // Manual-path fallback when no desktop portal/file browser is available.
+        std::filesystem::path dir = std::filesystem::current_path();
+        if (const char* home = std::getenv("HOME"); home && *home)
+            dir = std::filesystem::u8path(home);
+        const std::string full = (dir / "kit.sfz").u8string();
+        std::snprintf(fallbackSfzPath_.data(), fallbackSfzPath_.size(), "%s", full.c_str());
+        openFallbackSfzModal_ = true;
+    }
+
+    void drawFallbackSfzLoadModal()
+    {
+        if (openFallbackSfzModal_)
+        {
+            ImGui::OpenPopup("Load SFZ Kit");
+            openFallbackSfzModal_ = false;
+        }
+        if (ImGui::BeginPopupModal("Load SFZ Kit", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::TextUnformatted("Path to .sfz drum kit:");
+            ImGui::SetNextItemWidth(440.0f * s_);
+            ImGui::InputText("##SfzPath", fallbackSfzPath_.data(), fallbackSfzPath_.size());
+            if (ImGui::Button("Load", ImVec2(100.0f * s_, 0)))
+            {
+                const std::filesystem::path p = std::filesystem::u8path(fallbackSfzPath_.data());
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(p, ec))
+                {
+                    statusMessage_ = "SFZ kit file not found.";
+                }
+                else
+                {
+                    setState("kit_keymap", "auto");
+                    setState("sfz_kit_path", p.u8string().c_str());
+                    statusMessage_ = "Loading SFZ kit: " + p.filename().u8string();
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100.0f * s_, 0)))
+                ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
     }
 
     void drawFallbackMidiSaveModal()
@@ -462,6 +520,7 @@ private:
                         const bool isCur = (sfz.sfzLoaded && sfz.kitPath == k.sfzPath.u8string());
                         if (ImGui::Selectable(row.c_str(), isCur))
                         {
+                            setState("kit_keymap", k.keymapHint == KitKeymap::SMDrums ? "smdrums" : "gm");
                             setState("sfz_kit_path", k.sfzPath.u8string().c_str());
                             statusMessage_ = "Loading SFZ kit: " + k.name;
                         }
@@ -472,15 +531,7 @@ private:
 
             ImGui::SameLine();
             if (ImGui::Button("Load SFZ..."))
-            {
-                browserAction_ = BrowserAction::LoadSfz;
-               #if DAF_UI_FILE_BROWSER
-                FileBrowserOptions opts;
-                opts.saving = false;
-                opts.title  = "Load SFZ Drum Kit";
-                openFileBrowser(opts);
-               #endif
-            }
+                openSfzLoadDialog();
 
             ImGui::SameLine();
             if (ImGui::Button("Export MIDI"))
@@ -625,7 +676,16 @@ private:
                         if (ImGui::Selectable(nm, i == tel.styleIndex))
                         {
                             if (i < kNumStyles)
+                            {
+                                if (eng != nullptr)
+                                {
+                                    EngineCommand cmd;
+                                    cmd.kind = EngineCommandKind::SetExpansionStyleIndex;
+                                    cmd.a = -1;
+                                    eng->postCommand(cmd);
+                                }
                                 setParam(PARAM_STYLE, static_cast<float>(i));
+                            }
                             else if (eng != nullptr)
                             {
                                 EngineCommand cmd;
@@ -652,7 +712,16 @@ private:
                         if (ImGui::Selectable(nm, i == tel.drummerIndex))
                         {
                             if (i < kNumDrummers)
+                            {
+                                if (eng != nullptr)
+                                {
+                                    EngineCommand cmd;
+                                    cmd.kind = EngineCommandKind::SetExpansionDrummerIndex;
+                                    cmd.a = -1;
+                                    eng->postCommand(cmd);
+                                }
                                 setParam(PARAM_DRUMMER, static_cast<float>(i));
+                            }
                             else if (eng != nullptr)
                             {
                                 EngineCommand cmd;
@@ -1521,15 +1590,7 @@ private:
             }
             ImGui::SameLine();
             if (ImGui::Button("Browse .sfz..."))
-            {
-                browserAction_ = BrowserAction::LoadSfz;
-               #if DAF_UI_FILE_BROWSER
-                FileBrowserOptions opts;
-                opts.saving = false;
-                opts.title  = "Load SFZ Drum Kit";
-                openFileBrowser(opts);
-               #endif
-            }
+                openSfzLoadDialog();
             ImGui::Separator();
 
             const auto& paks = eng->expansions().loadedPaks();
@@ -1558,6 +1619,7 @@ private:
                     ImGui::PushStyleColor(ImGuiCol_Button, active ? IM_COL32(46, 132, 74, 255) : kColBtn);
                     if (ImGui::SmallButton(active ? "Loaded" : "Load"))
                     {
+                        setState("kit_keymap", k.keymapHint == KitKeymap::SMDrums ? "smdrums" : "gm");
                         setState("sfz_kit_path", k.sfzPath.u8string().c_str());
                         statusMessage_ = "Loading SFZ kit: " + k.name;
                     }
@@ -1598,6 +1660,8 @@ private:
     std::vector<uint8_t>           pendingMidiBytes_;
     std::array<char, 2048>         fallbackSavePath_{};
     bool                           openFallbackSaveModal_ = false;
+    std::array<char, 2048>         fallbackSfzPath_{};
+    bool                           openFallbackSfzModal_ = false;
     std::string                    statusMessage_;
 
     duskdaf::DuskPanel         panel_;

@@ -93,7 +93,8 @@ inline KitKeymap detectKeymapHint(const std::filesystem::path& sfzPath)
 inline bool isInternalMappingSubfile(const std::filesystem::path& relPath)
 {
     const std::string low = toLowerAscii(relPath.u8string());
-    if (low.find("/mappings/") != std::string::npos || low.find("\\mappings\\") != std::string::npos)
+    if (low.rfind("mappings/", 0) == 0 || low.rfind("mappings\\", 0) == 0
+        || low.find("/mappings/") != std::string::npos || low.find("\\mappings\\") != std::string::npos)
         return true;
     if (low.find("_curves.sfz") != std::string::npos || low.find("curves.sfz") != std::string::npos)
         return true;

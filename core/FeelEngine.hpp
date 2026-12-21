@@ -9,6 +9,7 @@
 
 #include "DrummerModel.hpp"
 #include "DrumTypes.hpp"
+#include "LimbSimulator.hpp"
 #include "MLInference.hpp"
 #include "StyleModel.hpp"
 
@@ -41,12 +42,14 @@ public:
     bool hasTimingStats() const noexcept { return timingStats_.loaded(); }
 
     // Apply sound-specific pocket delays, push/pull, swing, and power/timing
-    // variations to all playable events in `bar` (RT-safe, deterministic per bar).
+    // variations to all playable events in `bar` (RT-safe, deterministic per bar),
+    // while enforcing 4-limb playability on the final performed `playedBeat` times.
     void apply(ComposedBar& bar,
                const StyleModel& style,
                const DrummerModel& drummer,
                const FeelSettings& settings,
-               double bpm) const noexcept;
+               double bpm,
+               const LimbBoundaryState* prevBarBoundary = nullptr) const noexcept;
 
 private:
     float gmdFamilyBiasMs(DrumFamily family) const noexcept;

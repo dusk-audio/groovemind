@@ -51,7 +51,8 @@ void FeelEngine::apply(ComposedBar& bar,
                        const StyleModel& style,
                        const DrummerModel& drummer,
                        const FeelSettings& settings,
-                       double bpm) const noexcept
+                       double bpm,
+                       const LimbBoundaryState* prevBarBoundary) const noexcept
 {
     const double safeBpm = std::clamp(bpm, 30.0, 300.0);
     const double msPerBeat = 60000.0 / safeBpm;
@@ -187,7 +188,7 @@ void FeelEngine::apply(ComposedBar& bar,
         ev.velocity = std::clamp(vel, 0.05f, 1.0f);
     }
 
-    bar.sortByPlayedBeat();
+    LimbSimulator::enforcePerformedPlayability(bar, drummer, safeBpm, prevBarBoundary);
 }
 
 } // namespace groovemind

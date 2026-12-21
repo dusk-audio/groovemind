@@ -223,9 +223,24 @@ double TempoTracker::correctOctaveError(double rawBpm) const noexcept
 {
     if (hasTempoHint_ && tempoHint_ > 0.0)
     {
-        const double ratio = rawBpm / tempoHint_;
-        if (ratio > 1.8 && ratio < 2.2) return rawBpm * 0.5;
-        if (ratio > 0.45 && ratio < 0.55) return rawBpm * 2.0;
+        // Choose the octave (power-of-two multiple) nearest the host tempo hint.
+        // The generic 80-160 BPM preference below must not run when a hint exists:
+        // it would halve a legitimate 180 BPM estimate to 90 BPM.
+        double best = std::clamp(rawBpm, minBpm_, maxBpm_);
+        double bestDist = std::abs(best - tempoHint_);
+        for (int oct = -4; oct <= 4; ++oct)
+        {
+            const double cand = rawBpm * std::pow(2.0, oct);
+            if (cand < minBpm_ || cand > maxBpm_)
+                continue;
+            const double dist = std::abs(cand - tempoHint_);
+            if (dist < bestDist)
+            {
+                best = cand;
+                bestDist = dist;
+            }
+        }
+        return best;
     }
 
     double adjustedBpm = rawBpm;

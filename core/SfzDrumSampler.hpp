@@ -19,6 +19,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -55,8 +56,10 @@ struct SfzPreprocessResult
 {
     bool        alreadyMultiOut = false;
     bool        hasRoomBus      = false;
+    bool        limitExceeded   = false;
     KitKeymap   detectedKeymap  = KitKeymap::GM;
     std::string routedSfzText;
+    std::string errorMessage;
 };
 
 class SfzDrumSampler
@@ -155,9 +158,10 @@ private:
         float     hpState      = 0.0f;
         float     bpState1     = 0.0f;
         float     bpState2     = 0.0f;
-        float     chokeEnv     = 1.0f;
-        bool      choking      = false;
-        int       rrIndex      = 0;
+        float     chokeEnv       = 1.0f;
+        bool      choking        = false;
+        int       chokeDelayLeft = -1;
+        int       rrIndex        = 0;
         uint32_t  noiseState   = 0x12345678u;
     };
 
@@ -169,6 +173,20 @@ private:
         bool  isOff    = false;
     };
 
+    struct ScheduledAccumEvent
+    {
+        int       delay    = 0;
+        DrumPiece piece    = DrumPiece::Kick;
+        float     velocity = 0.75f;
+        float     compGain = 1.0f;
+    };
+
+    bool loadSfzFileInternal(const std::filesystem::path& sfzPath,
+                             KitKeymap keymapOverride,
+                             uint64_t expectedGen,
+                             bool enforceGen,
+                             std::string* errorOut);
+    void workerLoop();
     DynamicDecision computeDynamicLayer(DrumPiece piece, float velocity, Limb limb, int delaySamples) noexcept;
     void triggerSynthVoice(DrumPiece piece, const DynamicDecision& dyn, float intendedVel, int delaySamples) noexcept;
     void renderSynthVoices(float* const busL[kNumMixerBuses],
@@ -191,6 +209,11 @@ private:
     // Dynamic layer history & per-bus smoothed compensating scale.
     std::array<PieceHitHistory, kNumDrumPieces> pieceHistory_{};
     std::array<float, kNumMixerBuses>           busCompGain_{};
+
+    // Sample-accurate scheduled drum accumulation triggers (audio thread only).
+    static constexpr int kMaxAccumEvents = 128;
+    std::array<ScheduledAccumEvent, kMaxAccumEvents> accumEvents_{};
+    int accumEventCount_ = 0;
 
     // Drum-type sound accumulation state (all fixed-size, zero heap alloc).
     float kickSubLpL_         = 0.0f;
@@ -234,18 +257,27 @@ private:
     static constexpr int kMaxQueuedEvents = 256;
     std::array<QueuedSfizzEvent, kMaxQueuedEvents> queuedEvents_{};
     int queuedEventCount_ = 0;
+    std::atomic<uint64_t> activeSynthGen_{ 0 };
+    std::atomic<bool>     pendingSynthSilence_{ false };
+    uint64_t              audioSeenSynthGen_ = 0;
 #endif
 
-    // Background loader lifecycle (non-RT).
-    mutable std::mutex metadataMutex_;
-    std::string        loadedKitName_{ "Built-In Acoustic 4xRR" };
-    std::string        loadedKitPath_;
-    std::string        requestedKitPath_;
-    std::string        lastError_;
-    std::atomic<bool>  loadingInProgress_{ false };
-    std::atomic<uint64_t> loadGeneration_{ 0 };
-    std::mutex         workerMutex_;
-    std::thread        loaderThread_;
+    // Persistent background loader lifecycle (non-RT, non-blocking handoff).
+    mutable std::mutex      metadataMutex_;
+    std::string             loadedKitName_{ "Built-In Acoustic 4xRR" };
+    std::string             loadedKitPath_;
+    std::string             requestedKitPath_;
+    std::string             lastError_;
+    std::atomic<bool>       loadingInProgress_{ false };
+    std::atomic<uint64_t>   loadGeneration_{ 0 };
+    std::mutex              workerMutex_;
+    std::condition_variable workerCv_;
+    bool                    workerStop_     = false;
+    bool                    hasPendingLoad_ = false;
+    std::filesystem::path   pendingPath_;
+    KitKeymap               pendingKeymap_  = KitKeymap::Count;
+    uint64_t                pendingGen_     = 0;
+    std::thread             loaderThread_;
 };
 
 } // namespace groovemind

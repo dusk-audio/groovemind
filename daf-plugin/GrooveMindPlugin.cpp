@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
   #ifndef NOMINMAX
@@ -42,8 +44,9 @@ namespace
 
 enum StateIndex : uint32_t
 {
-    STATE_SFZ_KIT_PATH = 0,
-    STATE_KIT_KEYMAP   = 1,
+    STATE_SFZ_KIT_PATH      = 0,
+    STATE_KIT_KEYMAP        = 1,
+    STATE_WORKSTATION_STATE = 2,
     STATE_COUNT
 };
 
@@ -103,6 +106,7 @@ public:
     {
         const double sr = std::max(8000.0, getSampleRate());
         const int bs = std::clamp(static_cast<int>(getBufferSize()), 64, 4096);
+        preparedBlockSize_.store(static_cast<uint32_t>(bs), std::memory_order_release);
         engine_.prepare(sr, bs);
 
         loadOptionalResourcesAndExpansions();
@@ -248,8 +252,14 @@ protected:
         else if (index == STATE_KIT_KEYMAP)
         {
             state.key          = "kit_keymap";
-            state.defaultValue = "gm";
+            state.defaultValue = "auto";
             state.label        = "Kit Keymap";
+        }
+        else if (index == STATE_WORKSTATION_STATE)
+        {
+            state.key          = "workstation_state";
+            state.defaultValue = "";
+            state.label        = "Workstation State";
         }
     }
 
@@ -262,13 +272,50 @@ protected:
 
         if (k == "kit_keymap")
         {
-            if (v == "smdrums")
-                engine_.sampler().setKeymap(KitKeymap::SMDrums);
-            else if (v == "gm")
-                engine_.sampler().setKeymap(KitKeymap::GM);
+            std::string reloadPath;
+            KitKeymap reloadKm = KitKeymap::Count;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                const KitKeymap prevReq = requestedKeymap_;
+                if (v == "smdrums")
+                {
+                    requestedKeymap_ = KitKeymap::SMDrums;
+                    engine_.sampler().setKeymap(KitKeymap::SMDrums);
+                }
+                else if (v == "gm")
+                {
+                    requestedKeymap_ = KitKeymap::GM;
+                    engine_.sampler().setKeymap(KitKeymap::GM);
+                }
+                else if (v == "auto")
+                {
+                    requestedKeymap_ = KitKeymap::Count;
+                }
+                // Reload on every valid keymap change, including switching back to
+                // "auto" (Count), so the SFZ routing/activation is rebuilt against
+                // the restored override instead of keeping the previous manual map.
+                if (!persistedKitPath_.empty() && requestedKeymap_ != prevReq)
+                {
+                    reloadPath = persistedKitPath_;
+                    reloadKm   = requestedKeymap_;
+                }
+            }
+            if (!reloadPath.empty())
+            {
+                std::error_code ec;
+                const auto p = std::filesystem::u8path(reloadPath);
+                if (std::filesystem::is_regular_file(p, ec))
+                    engine_.sampler().loadSfzFileAsync(p, reloadKm);
+            }
         }
         else if (k == "sfz_kit_path")
         {
+            KitKeymap km = KitKeymap::Count;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                persistedKitPath_ = v;
+                km = requestedKeymap_;
+            }
             if (v.empty())
             {
                 engine_.sampler().unloadSfzKit();
@@ -278,8 +325,13 @@ protected:
                 std::error_code ec;
                 const auto p = std::filesystem::u8path(v);
                 if (std::filesystem::is_regular_file(p, ec))
-                    engine_.sampler().loadSfzFileAsync(p, KitKeymap::Count);
+                    engine_.sampler().loadSfzFileAsync(p, km);
             }
+        }
+        else if (k == "workstation_state")
+        {
+            if (!v.empty())
+                engine_.applyWorkstationStateJson(v);
         }
     }
 
@@ -290,11 +342,32 @@ protected:
         const std::string k(key);
         if (k == "sfz_kit_path")
         {
+            std::string path;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                path = persistedKitPath_;
+            }
+            if (!path.empty())
+                return String(path.c_str());
             return String(engine_.sampler().getPersistedKitPath().c_str());
         }
         if (k == "kit_keymap")
         {
-            return String(engine_.sampler().keymap() == KitKeymap::SMDrums ? "smdrums" : "gm");
+            KitKeymap km = KitKeymap::Count;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                km = requestedKeymap_;
+            }
+            if (km == KitKeymap::SMDrums)
+                return String("smdrums");
+            if (km == KitKeymap::GM)
+                return String("gm");
+            return String("auto");
+        }
+        if (k == "workstation_state")
+        {
+            const std::string json = engine_.serializeWorkstationStateJson();
+            return String(json.c_str());
         }
         return String();
     }
@@ -303,6 +376,7 @@ protected:
     {
         const double sr = std::max(8000.0, newSampleRate);
         const int bs = std::clamp(static_cast<int>(getBufferSize()), 64, 4096);
+        preparedBlockSize_.store(static_cast<uint32_t>(bs), std::memory_order_release);
         engine_.prepare(sr, bs);
     }
 
@@ -310,6 +384,7 @@ protected:
     {
         const double sr = std::max(8000.0, getSampleRate());
         const int bs = std::clamp(static_cast<int>(newBufferSize), 64, 4096);
+        preparedBlockSize_.store(static_cast<uint32_t>(bs), std::memory_order_release);
         engine_.prepare(sr, bs);
     }
 
@@ -356,15 +431,54 @@ protected:
             const double beatInBar    = std::max(0.0, static_cast<double>(tp.bbt.beat - 1))
                                       + (tp.bbt.ticksPerBeat > 0.0 ? (tp.bbt.tick / tp.bbt.ticksPerBeat) : 0.0);
             ppq = (barIndex * beatsPerBar + beatInBar) * quarterScale;
+            fallbackPlaying_ = false;
         }
         else if (hostPlaying)
         {
-            ppq = (static_cast<double>(tp.frame) / sr) * (bpm / 60.0);
+            // Frames alone cannot express tempo changes (applying the current BPM
+            // to all elapsed frames would jump PPQ backwards when tempo slows) and
+            // host frame scaling across sample-rate changes is not guaranteed.
+            // Anchor when the transport starts, then advance our own beat
+            // accumulator by each callback's duration so tempo and rate changes
+            // stay continuous; re-anchor if the host frame counter jumps (loop or
+            // seek) while the transport remains active.
+            if (!fallbackPlaying_)
+            {
+                fallbackPpq_ = (static_cast<double>(tp.frame) / sr) * (bpm / 60.0);
+            }
+            else if (fallbackFrameSr_ > 0.0 && sr == fallbackFrameSr_)
+            {
+                const uint64_t frameDelta = (tp.frame >= lastFallbackFrame_)
+                    ? (tp.frame - lastFallbackFrame_) : (lastFallbackFrame_ - tp.frame);
+                const uint64_t tolerance = std::max<uint64_t>(2, lastFallbackFrames_ / 16);
+                // A stationary frame counter (e.g. a host that leaves tp.frame at
+                // zero while playing) is not a seek: only a frame jump (non-zero
+                // delta outside the expected elapsed-block window) re-anchors.
+                const bool seeked = frameDelta != 0
+                                 && ((frameDelta > lastFallbackFrames_ + tolerance)
+                                     || (lastFallbackFrames_ > frameDelta + tolerance));
+                if (seeked)
+                    fallbackPpq_ = (static_cast<double>(tp.frame) / sr) * (bpm / 60.0);
+            }
+            ppq = fallbackPpq_;
+            fallbackPpq_ += (static_cast<double>(frames) / sr) * (bpm / 60.0);
+            fallbackPlaying_ = true;
+            lastFallbackFrame_ = tp.frame;
+            lastFallbackFrames_ = frames;
+            fallbackFrameSr_ = sr;
+        }
+        else
+        {
+            fallbackPlaying_ = false;
         }
 
-        // 2. Process in slices <= fallbackSilent_.size() so null output pointers
-        //    on oversized host blocks can never overflow fallbackSilent_.
-        constexpr uint32_t kMaxChunk = static_cast<uint32_t>(std::tuple_size<decltype(fallbackSilent_)>::value);
+        // 2. Process in slices <= min(preparedBlockSize_, kFallbackFrames) so
+        //    both incoming MIDI and procedural hits stay strictly within the prepared
+        //    sampler block size and null output pointers never overflow fallbackSilent_.
+        const uint32_t kMaxChunk = std::max<uint32_t>(
+            64u,
+            std::min<uint32_t>(preparedBlockSize_.load(std::memory_order_acquire),
+                               kFallbackFrames));
         uint32_t offset = 0;
         while (offset < frames)
         {
@@ -403,10 +517,14 @@ protected:
             float* outR[kNumMixerBuses];
             for (int b = 0; b < kNumMixerBuses; ++b)
             {
+                // Distinct fallback storage per channel: a null output pair must never
+                // alias itself or another bus (which would corrupt L/R or stem routing).
                 outL[b] = (outputs != nullptr && outputs[b * 2 + 0] != nullptr)
-                              ? (outputs[b * 2 + 0] + offset) : fallbackSilent_.data();
+                              ? (outputs[b * 2 + 0] + offset)
+                              : fallbackSilent_[static_cast<size_t>(b * 2 + 0)].data();
                 outR[b] = (outputs != nullptr && outputs[b * 2 + 1] != nullptr)
-                              ? (outputs[b * 2 + 1] + offset) : fallbackSilent_.data();
+                              ? (outputs[b * 2 + 1] + offset)
+                              : fallbackSilent_[static_cast<size_t>(b * 2 + 1)].data();
             }
 
             const double chunkPpq = ppq + (static_cast<double>(offset) * bpm) / (60.0 * sr);
@@ -438,14 +556,22 @@ private:
         const auto modDir = getModuleDirectory();
         const auto home   = getUserHomeDirectory();
 
-        // Optional GMD feel calibration reference files.
-        const std::array<std::filesystem::path, 5> resDirs = {{
+        // Optional GMD feel calibration reference files (aligned across Linux, macOS, Windows).
+        std::vector<std::filesystem::path> resDirs = {
             modDir / "Resources",
             modDir.parent_path() / "Resources",
             modDir.parent_path().parent_path() / "Resources",
-            home / ".local" / "share" / "Dusk Audio" / "GrooveMind" / "Resources",
-            std::filesystem::path("/usr/share/groovemind/Resources")
-        }};
+        };
+#if defined(_WIN32)
+        if (const char* appData = std::getenv("APPDATA"); appData && appData[0] != '\0')
+            resDirs.push_back(std::filesystem::path(appData) / "Dusk Audio" / "GrooveMind" / "Resources");
+#elif defined(__APPLE__)
+        if (!home.empty())
+            resDirs.push_back(home / "Library" / "Application Support" / "Dusk Audio" / "GrooveMind" / "Resources");
+#endif
+        if (!home.empty())
+            resDirs.push_back(home / ".local" / "share" / "Dusk Audio" / "GrooveMind" / "Resources");
+        resDirs.push_back(std::filesystem::path("/usr/share/groovemind/Resources"));
 
         for (const auto& dir : resDirs)
         {
@@ -459,23 +585,44 @@ private:
                 break;
         }
 
-        // Scan MiniPak (.gmpak) expansions & Dusk Studio's managed SFZ drum library.
-        const std::array<std::filesystem::path, 5> pakDirs = {{
+        // Scan MiniPak (.gmpak) expansions & Dusk Studio's managed SFZ drum library
+        // across module-relative and platform-standard user directories.
+        std::vector<std::filesystem::path> pakDirs = {
             modDir / "Expansions",
             modDir.parent_path() / "Expansions",
             modDir.parent_path().parent_path() / "Expansions",
-            home / ".local" / "share" / "Dusk Audio" / "GrooveMind" / "Expansions",
-            home / "Documents" / "Dusk Audio" / "GrooveMind" / "Expansions"
-        }};
+        };
+#if defined(_WIN32)
+        if (const char* appData = std::getenv("APPDATA"); appData && appData[0] != '\0')
+            pakDirs.push_back(std::filesystem::path(appData) / "Dusk Audio" / "GrooveMind" / "Expansions");
+#elif defined(__APPLE__)
+        if (!home.empty())
+            pakDirs.push_back(home / "Library" / "Application Support" / "Dusk Audio" / "GrooveMind" / "Expansions");
+#endif
+        if (!home.empty())
+        {
+            pakDirs.push_back(home / ".local" / "share" / "Dusk Audio" / "GrooveMind" / "Expansions");
+            pakDirs.push_back(home / "Documents" / "Dusk Audio" / "GrooveMind" / "Expansions");
+        }
         for (const auto& dir : pakDirs)
             engine_.scanExpansions(dir);
 
         engine_.refreshSfzKits();
     }
 
+    static constexpr uint32_t kFallbackFrames = 8192;
     DrummerEngine engine_;
     MidiEventBuffer midiOutBuf_;
-    std::array<float, 8192> fallbackSilent_{};
+    std::array<std::array<float, kFallbackFrames>, kNumMixerBuses * 2> fallbackSilent_{};
+    std::atomic<uint32_t> preparedBlockSize_{ 1024 };
+    double   fallbackPpq_ = 0.0;
+    bool     fallbackPlaying_ = false;
+    uint64_t lastFallbackFrame_ = 0;
+    uint64_t lastFallbackFrames_ = 0;
+    double   fallbackFrameSr_ = 0.0;
+    mutable std::mutex stateMutex_;
+    KitKeymap requestedKeymap_ = KitKeymap::Count;
+    std::string persistedKitPath_;
 };
 
 Plugin* createPlugin()

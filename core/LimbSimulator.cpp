@@ -75,6 +75,30 @@ Limb LimbSimulator::preferredHandFor(DrumPiece piece,
     }
 }
 
+double LimbSimulator::requiredLimbIntervalSec(DrumPiece fromPiece,
+                                              DrumPiece toPiece,
+                                              Limb limb,
+                                              const DrummerModel& drummer) noexcept
+{
+    const bool hand = isHandLimb(limb);
+    const double baseMaxRate = hand ? static_cast<double>(drummer.maxHandRateHz)
+                                    : static_cast<double>(drummer.maxFootRateHz);
+    const bool samePiece = (fromPiece == toPiece);
+    const double effectiveRate = samePiece ? (baseMaxRate * kMaxSamePieceRateBoost) : baseMaxRate;
+    const double minStrokeInterval = 1.0 / std::max(1.0, effectiveRate);
+
+    if (samePiece)
+        return std::max(kSimultaneousEpsilonSec, minStrokeInterval);
+
+    const Vec3 fromPos = piecePosition3D(fromPiece, drummer.leftHanded);
+    const Vec3 toPos   = piecePosition3D(toPiece, drummer.leftHanded);
+    const double distM = static_cast<double>(fromPos.distanceTo(toPos));
+    const double speed = hand ? static_cast<double>(drummer.handReachSpeedMps)
+                              : static_cast<double>(drummer.footReachSpeedMps);
+    const double travelTime = distM / std::max(0.5, speed);
+    return std::max(kSimultaneousEpsilonSec, std::max(minStrokeInterval, travelTime + 0.015));
+}
+
 bool LimbSimulator::canLimbReach(const LimbState& state,
                                  double timeSec,
                                  DrumPiece targetPiece,
@@ -88,36 +112,48 @@ bool LimbSimulator::canLimbReach(const LimbState& state,
     if (dt < kSimultaneousEpsilonSec)
         return false;
 
-    const bool hand = isHandLimb(limb);
-    const double baseMaxRate = hand ? static_cast<double>(drummer.maxHandRateHz)
-                                    : static_cast<double>(drummer.maxFootRateHz);
-    const bool samePiece = (state.lastPiece == targetPiece);
-    const double effectiveRate = samePiece ? (baseMaxRate * kMaxSamePieceRateBoost) : baseMaxRate;
-    const double minStrokeInterval = 1.0 / std::max(1.0, effectiveRate);
+    const double req = requiredLimbIntervalSec(state.lastPiece, targetPiece, limb, drummer);
+    return (dt + 1e-6 >= req);
+}
 
-    if (dt + 1e-6 < minStrokeInterval)
-        return false;
+LimbBoundaryState LimbSimulator::extractTerminalState(const ComposedBar& bar,
+                                                      const DrummerModel& drummer,
+                                                      double bpm,
+                                                      bool usePlayedBeat) noexcept
+{
+    LimbBoundaryState state{};
+    const double safeBpm    = std::clamp(bpm, 30.0, 300.0);
+    const double secPerBeat = 60.0 / safeBpm;
+    const double barDurSec  = bar.barLengthBeats * secPerBeat;
 
-    if (!samePiece)
+    std::array<double, kNumLimbs> latestSec = { -10.0, -10.0, -10.0, -10.0 };
+    for (int i = 0; i < bar.count; ++i)
     {
-        const Vec3 targetPos = piecePosition3D(targetPiece, drummer.leftHanded);
-        const double distM = static_cast<double>(state.lastPos.distanceTo(targetPos));
-        const double speed = hand ? static_cast<double>(drummer.handReachSpeedMps)
-                                  : static_cast<double>(drummer.footReachSpeedMps);
-        const double travelTime = distM / std::max(0.5, speed);
-        // Require travel time plus minimal stick lift clearance.
-        const double requiredTime = std::max(minStrokeInterval, travelTime + 0.015);
-        if (dt + 1e-6 < requiredTime)
-            return false;
+        const auto& ev = bar.events[static_cast<size_t>(i)];
+        if (ev.muted)
+            continue;
+        const size_t lIdx = static_cast<size_t>(ev.limb);
+        if (lIdx >= kNumLimbs)
+            continue;
+        const double beat = usePlayedBeat ? ev.playedBeat : ev.beatPosition;
+        const double tSec = beat * secPerBeat;
+        if (!state.limbs[lIdx].hasPrev || tSec >= latestSec[lIdx])
+        {
+            latestSec[lIdx]                  = tSec;
+            state.limbs[lIdx].hasPrev        = true;
+            state.limbs[lIdx].secBeforeBarStart = std::max(0.0, barDurSec - tSec);
+            state.limbs[lIdx].piece          = ev.piece;
+            state.limbs[lIdx].pos            = piecePosition3D(ev.piece, drummer.leftHanded);
+        }
     }
-
-    return true;
+    return state;
 }
 
 LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
                                          const DrummerModel& drummer,
                                          double bpm,
-                                         ComposedBar& outBar) const noexcept
+                                         ComposedBar& outBar,
+                                         const LimbBoundaryState* prevBarBoundary) const noexcept
 {
     LimbSimulationStats stats{};
     outBar.clear();
@@ -130,12 +166,14 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
     outBar.drummerIndex   = candidates.drummerIndex;
     outBar.sectionIndex   = candidates.sectionIndex;
 
-    const double safeBpm = std::clamp(bpm, 30.0, 300.0);
+    const double safeBpm    = std::clamp(bpm, 30.0, 300.0);
     const double secPerBeat = 60.0 / safeBpm;
 
     // Copy non-muted candidates into local fixed array and sort by:
-    //   1) quantized beat time ascending
-    //   2) layer priority descending (UserEdit > Fill > Accent > Groove)
+    //   1) layer priority descending (UserEdit > Fill > Accent > Groove) so
+    //      higher-priority hits claim limbs across the ENTIRE stroke-conflict
+    //      interval, not only on exact-time ties!
+    //   2) quantized beat time ascending within each priority tier
     //   3) velocity descending
     std::array<DrumEvent, ComposedBar::kMaxEvents> sorted{};
     int n = 0;
@@ -148,47 +186,128 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
 
     stableInsertionSort(sorted.begin(), sorted.begin() + n,
                         [](const DrumEvent& a, const DrumEvent& b) {
-                            if (std::abs(a.beatPosition - b.beatPosition) > 1e-4)
-                                return a.beatPosition < b.beatPosition;
                             if (layerPriority(a.layer) != layerPriority(b.layer))
                                 return layerPriority(a.layer) > layerPriority(b.layer);
+                            if (std::abs(a.beatPosition - b.beatPosition) > 1e-4)
+                                return a.beatPosition < b.beatPosition;
                             return a.velocity > b.velocity;
                         });
 
-    // If a Fill or UserEdit hit occurs on the same beat slot as a lower-priority
-    // Groove hit that would prevent realistic sticking on the next beat,
-    // priority ordering ensures higher-priority layers claim limbs first.
-    std::array<LimbState, kNumLimbs> limbStates{};
-    Limb lastHandUsed = drummer.leftHanded ? Limb::RightHand : Limb::LeftHand;
+    // Helper: check whether placing (timeSec, piece) on `limb` satisfies all
+    // already-accepted higher/equal-priority hits on `limb` (predecessor,
+    // successor, and previous-bar boundary).
+    auto fitsLimb = [&](Limb limb, double timeSec, DrumPiece piece) noexcept -> bool
+    {
+        const size_t lIdx = static_cast<size_t>(limb);
+        if (prevBarBoundary != nullptr && prevBarBoundary->limbs[lIdx].hasPrev)
+        {
+            const auto& b = prevBarBoundary->limbs[lIdx];
+            LimbState prevSt;
+            prevSt.hasPrev   = true;
+            prevSt.lastSec   = -b.secBeforeBarStart;
+            prevSt.lastPiece = b.piece;
+            prevSt.lastPos   = b.pos;
+            if (!canLimbReach(prevSt, timeSec, piece, limb, drummer))
+                return false;
+        }
 
-    // Track hi-hat state at the current beat cluster so open/closed/pedal never contradict.
-    double    lastHatClusterSec = -10.0;
-    DrumPiece lastHatPiece      = DrumPiece::HiHatClosed;
+        for (int j = 0; j < outBar.count; ++j)
+        {
+            const auto& existing = outBar.events[static_cast<size_t>(j)];
+            if (existing.limb != limb)
+                continue;
+            const double existSec = existing.beatPosition * secPerBeat;
+            if (std::abs(timeSec - existSec) < kSimultaneousEpsilonSec)
+                return false;
+            if (existSec < timeSec)
+            {
+                const double req = requiredLimbIntervalSec(existing.piece, piece, limb, drummer);
+                if ((timeSec - existSec) + 1e-6 < req)
+                    return false;
+            }
+            else
+            {
+                const double req = requiredLimbIntervalSec(piece, existing.piece, limb, drummer);
+                if ((existSec - timeSec) + 1e-6 < req)
+                    return false;
+            }
+        }
+        return true;
+    };
 
-    // Also enforce that two hands don't hit the exact same piece at the exact same time
-    // unless marked as a flam (which offsets one hand by ~20 ms in FeelEngine).
+    // Helper: find the most recent accepted event on `limb` strictly before `timeSec`.
+    auto findPrevOnLimb = [&](Limb limb, double timeSec, double& outPrevSec) noexcept -> bool
+    {
+        bool found = false;
+        double best = -1e9;
+        for (int j = 0; j < outBar.count; ++j)
+        {
+            const auto& existing = outBar.events[static_cast<size_t>(j)];
+            if (existing.limb != limb)
+                continue;
+            const double existSec = existing.beatPosition * secPerBeat;
+            if (existSec < timeSec && (!found || existSec > best))
+            {
+                best  = existSec;
+                found = true;
+            }
+        }
+        if (found)
+            outPrevSec = best;
+        return found;
+    };
+
+    // Helper: find the most recently used hand strictly before `timeSec` for sticking alternation.
+    auto findLastHandBefore = [&](double timeSec) noexcept -> Limb
+    {
+        Limb bestHand = drummer.leftHanded ? Limb::RightHand : Limb::LeftHand;
+        double bestSec = -1e9;
+        for (int j = 0; j < outBar.count; ++j)
+        {
+            const auto& existing = outBar.events[static_cast<size_t>(j)];
+            if (!isHandLimb(existing.limb))
+                continue;
+            const double existSec = existing.beatPosition * secPerBeat;
+            if (existSec < timeSec && existSec > bestSec)
+            {
+                bestSec  = existSec;
+                bestHand = existing.limb;
+            }
+        }
+        return bestHand;
+    };
+
     for (int i = 0; i < n; ++i)
     {
         DrumEvent ev = sorted[static_cast<size_t>(i)];
         const double timeSec = ev.beatPosition * secPerBeat;
         const auto& info = getPieceInfo(ev.piece);
 
-        // 1. Hi-hat physical exclusivity at the same instant:
+        // 1. Hi-hat physical exclusivity at the same instant against ALL accepted hits:
         //    Cannot play HiHatOpen simultaneously with HiHatClosed or HiHatPedal.
         if (info.family == DrumFamily::HiHat)
         {
-            if (std::abs(timeSec - lastHatClusterSec) < kSimultaneousEpsilonSec)
+            bool hatConflict = false;
+            for (int j = 0; j < outBar.count; ++j)
             {
-                const bool openConflict =
-                    (ev.piece == DrumPiece::HiHatOpen && lastHatPiece != DrumPiece::HiHatOpen)
-                    || (ev.piece != DrumPiece::HiHatOpen && lastHatPiece == DrumPiece::HiHatOpen)
-                    || (ev.piece == lastHatPiece);
-                if (openConflict)
-                {
-                    ++stats.hatChokeResolved;
-                    ++stats.droppedConflicts;
+                const auto& existing = outBar.events[static_cast<size_t>(j)];
+                if (pieceToFamily(existing.piece) != DrumFamily::HiHat)
                     continue;
+                if (std::abs(timeSec - existing.beatPosition * secPerBeat) < kSimultaneousEpsilonSec)
+                {
+                    if ((ev.piece == DrumPiece::HiHatOpen) != (existing.piece == DrumPiece::HiHatOpen)
+                        || ev.piece == existing.piece)
+                    {
+                        hatConflict = true;
+                        break;
+                    }
                 }
+            }
+            if (hatConflict)
+            {
+                ++stats.hatChokeResolved;
+                ++stats.droppedConflicts;
+                continue;
             }
         }
 
@@ -196,30 +315,21 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         if (info.isFootPiece)
         {
             const Limb foot = (ev.piece == DrumPiece::Kick) ? Limb::RightFoot : Limb::LeftFoot;
-            auto& st = limbStates[static_cast<size_t>(foot)];
-            if (!canLimbReach(st, timeSec, ev.piece, foot, drummer))
+            if (!fitsLimb(foot, timeSec, ev.piece))
             {
                 ++stats.droppedConflicts;
                 continue;
             }
             ev.limb = foot;
-            st.hasPrev   = true;
-            st.lastSec   = timeSec;
-            st.lastPiece = ev.piece;
-            st.lastPos   = piecePosition3D(ev.piece, drummer.leftHanded);
-            if (info.family == DrumFamily::HiHat)
-            {
-                lastHatClusterSec = timeSec;
-                lastHatPiece      = ev.piece;
-            }
             if (outBar.add(ev))
                 ++stats.acceptedEvents;
             continue;
         }
 
         // 3. Hand pieces: determine primary candidate hand and fallback alternate hand.
-        const bool userPinnedHand = (ev.layer == EventLayer::UserEdit && isHandLimb(ev.limb));
+        const bool userPinnedHand   = (ev.layer == EventLayer::UserEdit && isHandLimb(ev.limb));
         const bool isFillOrFastRoll = (ev.layer == EventLayer::Fill);
+        const Limb lastHandUsed     = findLastHandBefore(timeSec);
 
         Limb primaryHand = userPinnedHand
             ? ev.limb
@@ -228,33 +338,28 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
 
         // If the primary hand just struck within a fast 16th interval on a tom/snare,
         // naturally alternate hands for fluid drummer sticking.
-        if (!userPinnedHand)
+        if (!userPinnedHand && (info.family == DrumFamily::Snare || info.family == DrumFamily::Tom))
         {
-            const auto& pState = limbStates[static_cast<size_t>(primaryHand)];
-            if (pState.hasPrev && (timeSec - pState.lastSec) < 0.16
-                && (info.family == DrumFamily::Snare || info.family == DrumFamily::Tom))
+            double pPrevSec = -10.0;
+            if (findPrevOnLimb(primaryHand, timeSec, pPrevSec) && (timeSec - pPrevSec) < 0.16)
             {
-                const auto& aState = limbStates[static_cast<size_t>(altHand)];
-                if (canLimbReach(aState, timeSec, ev.piece, altHand, drummer))
-                {
+                if (fitsLimb(altHand, timeSec, ev.piece))
                     std::swap(primaryHand, altHand);
-                }
             }
         }
 
         Limb chosenHand = primaryHand;
-        bool assigned = false;
+        bool assigned   = false;
 
-        if (canLimbReach(limbStates[static_cast<size_t>(primaryHand)], timeSec, ev.piece, primaryHand, drummer))
+        if (fitsLimb(primaryHand, timeSec, ev.piece))
         {
             chosenHand = primaryHand;
-            assigned = true;
+            assigned   = true;
         }
-        else if (!userPinnedHand
-                 && canLimbReach(limbStates[static_cast<size_t>(altHand)], timeSec, ev.piece, altHand, drummer))
+        else if (!userPinnedHand && fitsLimb(altHand, timeSec, ev.piece))
         {
             chosenHand = altHand;
-            assigned = true;
+            assigned   = true;
             ++stats.reassignedLimbs;
         }
 
@@ -266,12 +371,11 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
 
         // Prevent duplicate simultaneous non-flam strikes on the exact same drum piece.
         bool duplicateSamePiece = false;
-        for (int j = outBar.count - 1; j >= 0; --j)
+        for (int j = 0; j < outBar.count; ++j)
         {
             const auto& prev = outBar.events[static_cast<size_t>(j)];
-            if (std::abs(prev.beatPosition - ev.beatPosition) * secPerBeat >= kSimultaneousEpsilonSec)
-                break;
-            if (prev.piece == ev.piece && !ev.flam)
+            if (std::abs(prev.beatPosition - ev.beatPosition) * secPerBeat < kSimultaneousEpsilonSec
+                && prev.piece == ev.piece && !ev.flam)
             {
                 duplicateSamePiece = true;
                 break;
@@ -284,43 +388,197 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         }
 
         ev.limb = chosenHand;
-        auto& st = limbStates[static_cast<size_t>(chosenHand)];
-        st.hasPrev   = true;
-        st.lastSec   = timeSec;
-        st.lastPiece = ev.piece;
-        st.lastPos   = piecePosition3D(ev.piece, drummer.leftHanded);
-        lastHandUsed = chosenHand;
-
-        if (info.family == DrumFamily::HiHat)
-        {
-            lastHatClusterSec = timeSec;
-            lastHatPiece      = ev.piece;
-        }
-
         if (outBar.add(ev))
             ++stats.acceptedEvents;
     }
 
+    // Restore chronological nominal beat order for downstream consumers.
+    stableInsertionSort(outBar.events.begin(), outBar.events.begin() + outBar.count,
+                        [](const DrumEvent& a, const DrumEvent& b) {
+                            if (std::abs(a.beatPosition - b.beatPosition) > 1e-6)
+                                return a.beatPosition < b.beatPosition;
+                            return static_cast<int>(a.limb) < static_cast<int>(b.limb);
+                        });
+
     return stats;
 }
 
-bool LimbSimulator::verifyPlayable(const ComposedBar& bar,
-                                   const DrummerModel& drummer,
-                                   double bpm) noexcept
+void LimbSimulator::enforcePerformedPlayability(ComposedBar& bar,
+                                                const DrummerModel& drummer,
+                                                double bpm,
+                                                const LimbBoundaryState* prevBarBoundary) noexcept
 {
-    const double safeBpm = std::clamp(bpm, 30.0, 300.0);
+    if (bar.count <= 0)
+        return;
+
+    const double safeBpm    = std::clamp(bpm, 30.0, 300.0);
     const double secPerBeat = 60.0 / safeBpm;
+    const double barEndSec  = (bar.barLengthBeats - 1e-4) * secPerBeat;
 
-    std::array<LimbState, kNumLimbs> states{};
-
-    for (int i = 0; i < bar.count; ++i)
+    // Enforce per-limb stroke-rate & reach limits on performed times (`playedBeat`).
+    // Because the bar already passed solve() on nominal `beatPosition`, clamping
+    // conflicting opposing nudges back toward playable spacing preserves every
+    // already-valid zero-nudge event unchanged.
+    for (int l = 0; l < kNumLimbs; ++l)
     {
-        const auto& ev = bar.events[static_cast<size_t>(i)];
-        if (ev.muted)
+        const auto limb = static_cast<Limb>(l);
+        std::array<int, ComposedBar::kMaxEvents> indices{};
+        int count = 0;
+        for (int i = 0; i < bar.count; ++i)
+        {
+            const auto& ev = bar.events[static_cast<size_t>(i)];
+            if (!ev.muted && ev.limb == limb)
+                indices[static_cast<size_t>(count++)] = i;
+        }
+        if (count == 0)
             continue;
 
-        const double timeSec = ev.beatPosition * secPerBeat;
-        const auto& info = getPieceInfo(ev.piece);
+        // Sort limb events by nominal beatPosition (their solved order).
+        stableInsertionSort(indices.begin(), indices.begin() + count,
+                            [&](int ia, int ib) {
+                                return bar.events[static_cast<size_t>(ia)].beatPosition
+                                     < bar.events[static_cast<size_t>(ib)].beatPosition;
+                            });
+
+        // 1. Respect optional previous-bar boundary on event 0.
+        double prevFloorSec = 0.0;
+        if (prevBarBoundary != nullptr && prevBarBoundary->limbs[static_cast<size_t>(l)].hasPrev)
+        {
+            const auto& b = prevBarBoundary->limbs[static_cast<size_t>(l)];
+            auto& ev0 = bar.events[static_cast<size_t>(indices[0])];
+            const double req0 = requiredLimbIntervalSec(b.piece, ev0.piece, limb, drummer) + 1e-4;
+            prevFloorSec = std::max(0.0, -b.secBeforeBarStart + req0);
+            double t0 = ev0.playedBeat * secPerBeat;
+            if (t0 < prevFloorSec)
+            {
+                t0 = std::min(barEndSec, prevFloorSec);
+                ev0.playedBeat     = t0 / secPerBeat;
+                ev0.timingOffsetMs = static_cast<float>((t0 - ev0.beatPosition * secPerBeat) * 1000.0);
+            }
+        }
+
+        // 2. Enforce spacing between every adjacent pair (a, b) on this limb.
+        for (int k = 1; k < count; ++k)
+        {
+            auto& evA = bar.events[static_cast<size_t>(indices[static_cast<size_t>(k - 1)])];
+            auto& evB = bar.events[static_cast<size_t>(indices[static_cast<size_t>(k)])];
+
+            const double reqSec = requiredLimbIntervalSec(evA.piece, evB.piece, limb, drummer) + 1e-4;
+            double tA = evA.playedBeat * secPerBeat;
+            double tB = evB.playedBeat * secPerBeat;
+
+            if (tB - tA < reqSec)
+            {
+                const double deficit = reqSec - (tB - tA);
+                double aFloor = prevFloorSec;
+                if (k >= 2)
+                {
+                    const auto& evPrev = bar.events[static_cast<size_t>(indices[static_cast<size_t>(k - 2)])];
+                    aFloor = evPrev.playedBeat * secPerBeat
+                           + requiredLimbIntervalSec(evPrev.piece, evA.piece, limb, drummer) + 1e-4;
+                }
+
+                // Pull evA earlier if it was nudged late (respecting aFloor), then push evB later.
+                const double aMaxPull = std::max(0.0, tA - aFloor);
+                const double aLate    = std::max(0.0, tA - evA.beatPosition * secPerBeat);
+                const double aPull    = std::min(aMaxPull, std::min(deficit * 0.5, aLate > 0.0 ? std::max(aLate, deficit * 0.5) : 0.0));
+                tA -= aPull;
+                double rem = deficit - aPull;
+
+                const double bHeadroom = std::max(0.0, barEndSec - tB);
+                const double bPush = std::min(bHeadroom, rem);
+                tB += bPush;
+                rem -= bPush;
+
+                if (rem > 1e-6)
+                {
+                    const double extraPull = std::min(std::max(0.0, tA - aFloor), rem);
+                    tA -= extraPull;
+                }
+
+                evA.playedBeat     = std::clamp(tA / secPerBeat, 0.0, bar.barLengthBeats - 1e-4);
+                evA.timingOffsetMs = static_cast<float>((evA.playedBeat - evA.beatPosition) * secPerBeat * 1000.0);
+                evB.playedBeat     = std::clamp(tB / secPerBeat, 0.0, bar.barLengthBeats - 1e-4);
+                evB.timingOffsetMs = static_cast<float>((evB.playedBeat - evB.beatPosition) * secPerBeat * 1000.0);
+            }
+        }
+    }
+
+    // Also guard against open/closed hi-hat drifting within the 6 ms exclusivity window after nudges.
+    bar.sortByPlayedBeat();
+    for (int i = 1; i < bar.count; ++i)
+    {
+        auto& ev = bar.events[static_cast<size_t>(i)];
+        if (ev.muted || pieceToFamily(ev.piece) != DrumFamily::HiHat)
+            continue;
+        for (int j = i - 1; j >= 0; --j)
+        {
+            const auto& prev = bar.events[static_cast<size_t>(j)];
+            if (prev.muted || pieceToFamily(prev.piece) != DrumFamily::HiHat)
+                continue;
+            const double dt = (ev.playedBeat - prev.playedBeat) * secPerBeat;
+            if (dt >= kSimultaneousEpsilonSec)
+                break;
+            if ((prev.piece == DrumPiece::HiHatOpen) != (ev.piece == DrumPiece::HiHatOpen))
+            {
+                const double minSec = std::min(barEndSec, prev.playedBeat * secPerBeat + kSimultaneousEpsilonSec + 5e-4);
+                ev.playedBeat     = minSec / secPerBeat;
+                ev.timingOffsetMs = static_cast<float>((ev.playedBeat - ev.beatPosition) * secPerBeat * 1000.0);
+            }
+        }
+    }
+
+    bar.sortByPlayedBeat();
+}
+
+bool LimbSimulator::verifyPlayableClock(const ComposedBar& bar,
+                                        const DrummerModel& drummer,
+                                        double bpm,
+                                        bool usePlayedBeat,
+                                        const LimbBoundaryState* prevBarBoundary) noexcept
+{
+    const double safeBpm    = std::clamp(bpm, 30.0, 300.0);
+    const double secPerBeat = 60.0 / safeBpm;
+
+    // Sort a local copy by the verified clock so out-of-order events can't mask violations.
+    std::array<DrumEvent, ComposedBar::kMaxEvents> ordered{};
+    int count = 0;
+    for (int i = 0; i < bar.count && count < ComposedBar::kMaxEvents; ++i)
+    {
+        const auto& ev = bar.events[static_cast<size_t>(i)];
+        if (!ev.muted)
+            ordered[static_cast<size_t>(count++)] = ev;
+    }
+
+    stableInsertionSort(ordered.begin(), ordered.begin() + count,
+                        [usePlayedBeat](const DrumEvent& a, const DrumEvent& b) {
+                            const double ta = usePlayedBeat ? a.playedBeat : a.beatPosition;
+                            const double tb = usePlayedBeat ? b.playedBeat : b.beatPosition;
+                            return ta < tb;
+                        });
+
+    std::array<LimbState, kNumLimbs> states{};
+    if (prevBarBoundary != nullptr)
+    {
+        for (int l = 0; l < kNumLimbs; ++l)
+        {
+            const auto& b = prevBarBoundary->limbs[static_cast<size_t>(l)];
+            if (b.hasPrev)
+            {
+                states[static_cast<size_t>(l)].hasPrev   = true;
+                states[static_cast<size_t>(l)].lastSec   = -b.secBeforeBarStart;
+                states[static_cast<size_t>(l)].lastPiece = b.piece;
+                states[static_cast<size_t>(l)].lastPos   = b.pos;
+            }
+        }
+    }
+
+    for (int i = 0; i < count; ++i)
+    {
+        const auto& ev = ordered[static_cast<size_t>(i)];
+        const double beat    = usePlayedBeat ? ev.playedBeat : ev.beatPosition;
+        const double timeSec = beat * secPerBeat;
+        const auto& info     = getPieceInfo(ev.piece);
         if (info.isFootPiece && isHandLimb(ev.limb))
             return false;
         if (!info.isFootPiece && !isHandLimb(ev.limb))
@@ -335,10 +593,11 @@ bool LimbSimulator::verifyPlayable(const ComposedBar& bar,
         {
             for (int j = 0; j < i; ++j)
             {
-                const auto& prev = bar.events[static_cast<size_t>(j)];
-                if (prev.muted || pieceToFamily(prev.piece) != DrumFamily::HiHat)
+                const auto& prev = ordered[static_cast<size_t>(j)];
+                if (pieceToFamily(prev.piece) != DrumFamily::HiHat)
                     continue;
-                if (std::abs(prev.beatPosition - ev.beatPosition) * secPerBeat < kSimultaneousEpsilonSec)
+                const double prevBeat = usePlayedBeat ? prev.playedBeat : prev.beatPosition;
+                if (std::abs(prevBeat - beat) * secPerBeat < kSimultaneousEpsilonSec)
                 {
                     if ((prev.piece == DrumPiece::HiHatOpen) != (ev.piece == DrumPiece::HiHatOpen))
                         return false;
@@ -353,6 +612,22 @@ bool LimbSimulator::verifyPlayable(const ComposedBar& bar,
     }
 
     return true;
+}
+
+bool LimbSimulator::verifyPlayable(const ComposedBar& bar,
+                                   const DrummerModel& drummer,
+                                   double bpm,
+                                   const LimbBoundaryState* prevBarBoundary) noexcept
+{
+    return verifyPlayableClock(bar, drummer, bpm, false, prevBarBoundary);
+}
+
+bool LimbSimulator::verifyPlayablePerformed(const ComposedBar& bar,
+                                            const DrummerModel& drummer,
+                                            double bpm,
+                                            const LimbBoundaryState* prevBarBoundary) noexcept
+{
+    return verifyPlayableClock(bar, drummer, bpm, true, prevBarBoundary);
 }
 
 } // namespace groovemind

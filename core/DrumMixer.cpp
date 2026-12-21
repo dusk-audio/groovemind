@@ -466,6 +466,11 @@ void DrumMixer::process(float* const inL[kNumMixerBuses],
         {
             std::fill_n(outL[b], numFrames, 0.0f);
             std::fill_n(outR[b], numFrames, 0.0f);
+            auto& st = dsp_[static_cast<size_t>(b)];
+            st.peakL    = 0.0f;
+            st.peakR    = 0.0f;
+            st.compGrDb = 0.0f;
+            st.compEnv  = 0.0f;
             meterPeakL_[static_cast<size_t>(b)].store(0.0f, std::memory_order_relaxed);
             meterPeakR_[static_cast<size_t>(b)].store(0.0f, std::memory_order_relaxed);
             meterGrDb_[static_cast<size_t>(b)].store(0.0f, std::memory_order_relaxed);
@@ -540,6 +545,11 @@ void DrumMixer::process(float* const inL[kNumMixerBuses],
     {
         std::fill_n(outL[BUS_MAIN], numFrames, 0.0f);
         std::fill_n(outR[BUS_MAIN], numFrames, 0.0f);
+        auto& st = dsp_[BUS_MAIN];
+        st.peakL    = 0.0f;
+        st.peakR    = 0.0f;
+        st.compGrDb = 0.0f;
+        st.compEnv  = 0.0f;
         meterPeakL_[BUS_MAIN].store(0.0f, std::memory_order_relaxed);
         meterPeakR_[BUS_MAIN].store(0.0f, std::memory_order_relaxed);
         meterGrDb_[BUS_MAIN].store(0.0f, std::memory_order_relaxed);

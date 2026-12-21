@@ -29,7 +29,7 @@ void GrooveExtractor::reset() noexcept
     hitCount_ = 0;
     accumulatedTimingOffsets_.fill(0.0f);
     accumulatedVelocities_.fill(0.0f);
-    slotHitCounts_.fill(0);
+    slotHitCounts_.fill(0.0f);
     extractedGroove_.reset();
     barsAnalyzed_     = 0;
     lastBarStartTime_ = 0.0;
@@ -119,7 +119,7 @@ void GrooveExtractor::addTransient(const TransientEvent& event, double currentBp
 
     accumulatedTimingOffsets_[static_cast<size_t>(slot)] += timingOffsetMs;
     accumulatedVelocities_[static_cast<size_t>(slot)]    += event.strength;
-    ++slotHitCounts_[static_cast<size_t>(slot)];
+    slotHitCounts_[static_cast<size_t>(slot)]            += 1.0f;
 }
 
 void GrooveExtractor::updateExtractedGroove() noexcept
@@ -128,10 +128,10 @@ void GrooveExtractor::updateExtractedGroove() noexcept
     for (int i = 0; i < ExtractedGroove::SLOTS_PER_BAR; ++i)
     {
         const size_t idx = static_cast<size_t>(i);
-        if (slotHitCounts_[idx] > 0)
+        if (slotHitCounts_[idx] > 1e-4f)
         {
-            const float newTiming   = accumulatedTimingOffsets_[idx] / static_cast<float>(slotHitCounts_[idx]);
-            const float newVelocity = accumulatedVelocities_[idx] / static_cast<float>(slotHitCounts_[idx]);
+            const float newTiming   = accumulatedTimingOffsets_[idx] / slotHitCounts_[idx];
+            const float newVelocity = accumulatedVelocities_[idx] / slotHitCounts_[idx];
 
             extractedGroove_.timingOffsets[idx] =
                 extractedGroove_.timingOffsets[idx] * (1.0f - adaptationRate_) + newTiming * adaptationRate_;
@@ -141,7 +141,7 @@ void GrooveExtractor::updateExtractedGroove() noexcept
                 extractedGroove_.velocityMultipliers[idx] * (1.0f - adaptationRate_) + velMul * adaptationRate_;
 
             extractedGroove_.confidence[idx] = std::clamp(
-                static_cast<float>(slotHitCounts_[idx]) / static_cast<float>(analysisWindowBars_ * 2),
+                slotHitCounts_[idx] / static_cast<float>(analysisWindowBars_ * 2),
                 0.0f, 1.0f);
             ++slotsWithData;
         }
@@ -161,7 +161,7 @@ void GrooveExtractor::updateExtractedGroove() noexcept
         const size_t idx = static_cast<size_t>(i);
         accumulatedTimingOffsets_[idx] *= 0.7f;
         accumulatedVelocities_[idx]    *= 0.7f;
-        slotHitCounts_[idx]             = static_cast<int>(slotHitCounts_[idx] * 0.7f);
+        slotHitCounts_[idx]            *= 0.7f;
     }
 }
 
@@ -220,19 +220,19 @@ void FollowModeController::updateBarTracking(double hostPositionBeats, double ho
     if (hostBpm <= 0.0)
         return;
 
-    const double currentBar = std::floor(hostPositionBeats / 4.0);
-    const double lastBar    = std::floor(lastPositionBeats_ / 4.0);
+    const double currentBar     = std::floor(hostPositionBeats / 4.0);
+    const double lastBar        = std::floor(lastPositionBeats_ / 4.0);
+    const double barStartBeats  = currentBar * 4.0;
+    const double samplesPerBeat = sampleRate_ / (hostBpm / 60.0);
+    const double samplesIntoBar = (hostPositionBeats - barStartBeats) * samplesPerBeat;
+
+    // Keep the sample-to-beat origin synced on every block so mid-bar tempo changes
+    // or Follow Mode re-enables immediately map transients to the right slot, while
+    // firing bar-completion notifications strictly on bar boundaries/seeks.
+    currentBarStart_ = streamSampleCursor_ - samplesIntoBar;
 
     if (lastPositionBeats_ < 0.0 || currentBar != lastBar || hostPositionBeats < lastPositionBeats_)
-    {
-        const double barStartBeats  = currentBar * 4.0;
-        const double samplesPerBeat = sampleRate_ / (hostBpm / 60.0);
-        const double samplesIntoBar = (hostPositionBeats - barStartBeats) * samplesPerBeat;
-        // Anchor bar origin to the monotonic stream sample clock (matching TransientDetector)
-        // rather than accumulating numSamples into currentBarStart_.
-        currentBarStart_ = streamSampleCursor_ - samplesIntoBar;
         grooveExtractor_.notifyBarStart(currentBarStart_);
-    }
 
     lastPositionBeats_ = hostPositionBeats;
 }
@@ -271,11 +271,14 @@ void FollowModeController::processAudio(const float* leftChannel, const float* r
         leftChannel, rightChannel, numSamples,
         lastTransients_.data(), lastTransients_.size());
 
+    // Quantize groove extraction on the same host BPM grid used for currentBarStart_
+    // so GrooveExtractor's 16th-note slots align with DrummerEngine's host-grid consumer.
+    const double grooveBpm = (hostBpm > 0.0) ? hostBpm : currentBpm_;
     for (size_t i = 0; i < lastTransientCount_; ++i)
     {
         const auto& tr = lastTransients_[i];
         tempoTracker_.addTransient(tr.timeInSamples, tr.strength, tr.instrumentCategory);
-        grooveExtractor_.addTransient(tr, currentBpm_, currentBarStart_);
+        grooveExtractor_.addTransient(tr, grooveBpm, currentBarStart_);
     }
 
     streamSampleCursor_ += static_cast<double>(numSamples);

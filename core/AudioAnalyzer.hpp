@@ -94,8 +94,10 @@ private:
     // Onset detection
     float prevEnergy_         = 0.0f;
     float onsetThreshold_     = 0.1f;
+    bool  onsetActive_        = false;
     int   onsetCount_         = 0;
     int   samplesSinceReset_  = 0;
+    int   totalWarmupSamples_ = 0;
     int   onsetWindowSamples_ = 88200;
 
     // 3-band spectral analysis

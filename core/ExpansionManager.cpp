@@ -17,22 +17,24 @@ int ExpansionManager::scanDirectory(const std::filesystem::path& expansionsDir,
                                     DrummerLibrary& drummers)
 {
     std::error_code ec;
-    if (!std::filesystem::is_directory(expansionsDir, ec))
-        return 0;
-
     int loadedCount = 0;
-    for (std::filesystem::directory_iterator it(expansionsDir, ec), end; !ec && it != end; it.increment(ec))
+    if (std::filesystem::is_directory(expansionsDir, ec))
     {
-        if (!it->is_directory(ec))
-            continue;
-        const auto dir = it->path();
-        if (std::filesystem::is_regular_file(dir / "manifest.json", ec))
+        for (std::filesystem::directory_iterator it(expansionsDir, ec), end; !ec && it != end; it.increment(ec))
         {
-            if (loadMiniPak(dir, styles, drummers))
-                ++loadedCount;
+            if (!it->is_directory(ec))
+                continue;
+            const auto dir = it->path();
+            if (std::filesystem::is_regular_file(dir / "manifest.json", ec))
+            {
+                if (loadMiniPak(dir, styles, drummers))
+                    ++loadedCount;
+            }
         }
     }
 
+    // Always refresh installed SFZ kits (including Dusk Studio's managed library),
+    // even when the MiniPak expansion directory does not exist yet on first run.
     refreshSfzKits(true);
     return loadedCount;
 }
@@ -96,7 +98,7 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
         {
             std::string rel;
             std::string kitName;
-            KitKeymap keymap = KitKeymap::GM;
+            KitKeymap keymap = KitKeymap::Count; // unresolved -> infer below
 
             if (item.isString())
             {
@@ -106,8 +108,11 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
             {
                 rel = item["sfz"].asString();
                 kitName = item["name"].asString();
-                if (dusk_sfz::toLowerAscii(item["keymap"].asString()) == "smdrums")
+                const std::string km = dusk_sfz::toLowerAscii(item["keymap"].asString());
+                if (km == "smdrums")
                     keymap = KitKeymap::SMDrums;
+                else if (km == "gm")
+                    keymap = KitKeymap::GM;
             }
             if (rel.empty()) continue;
 
@@ -115,6 +120,12 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
             std::error_code ec;
             if (!std::filesystem::is_regular_file(sfzPath, ec))
                 continue;
+
+            // String-form entries (and object entries without an explicit keymap)
+            // use the same path-based hint as automatic discovery, while explicit
+            // manifest keymap overrides are preserved.
+            if (keymap == KitKeymap::Count)
+                keymap = dusk_sfz::detectKeymapHint(sfzPath);
 
             DiscoveredSfzKit kit;
             kit.id         = info.id + ":" + rel;

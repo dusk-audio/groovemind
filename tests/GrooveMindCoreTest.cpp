@@ -166,7 +166,9 @@ void testProceduralStylesAndDrummers()
 
             check(b0.count >= 6, "Procedural bar produces playable events for every style x drummer");
             check(LimbSimulator::verifyPlayable(b0, drummers.get(d), ctx.bpm),
-                  "Every composed procedural bar satisfies 4-limb playability");
+                  "Every composed procedural bar satisfies nominal 4-limb playability");
+            check(LimbSimulator::verifyPlayablePerformed(b0, drummers.get(d), ctx.bpm),
+                  "Every composed procedural bar satisfies performed-clock 4-limb playability");
 
             if (b0.count != b1.count || (b0.count > 0 && b1.count > 0 && std::abs(b0.events[0].velocity - b1.events[0].velocity) > 1e-4f))
                 ++distinctAcrossBars;
@@ -272,6 +274,8 @@ void testRealTimeFillGenerator()
         check(bar.isFillBar && fillEvents >= 2, "Real-time fill generator produces playable fill events");
         check(LimbSimulator::verifyPlayable(bar, drummers.get(3), ctx.bpm),
               "Generated fill bar remains strictly 4-limb playable");
+        check(LimbSimulator::verifyPlayablePerformed(bar, drummers.get(3), ctx.bpm),
+              "Generated fill bar remains strictly 4-limb playable on performed clock");
     }
 }
 
@@ -1034,6 +1038,22 @@ void testTempoTrackerSub200msAndPhaseOffset()
         check(std::abs(halfBeatPhase - 0.5f) < 0.05f,
               "TempoTracker reports phase ~0.5 midway between offset beats");
     }
+
+    // 3. A host tempo hint selects the nearest octave: a 180 BPM hint must keep
+    //    an observed 180 BPM instead of halving it via the 80-160 default preference.
+    {
+        TempoTracker tracker;
+        tracker.prepare(44100.0);
+        tracker.setTempoHint(180.0);
+
+        const double beatPeriod = 44100.0 / 3.0; // 180 BPM @ 44.1 kHz
+        for (int n = 0; n < 24; ++n)
+            tracker.addTransient(500.0 + static_cast<double>(n) * beatPeriod, 0.9f, 0);
+
+        const auto est = tracker.getTempoEstimate();
+        check(est.confidence > 0.1f && std::abs(est.bpm - 180.0) < 5.0,
+              "TempoTracker with 180 BPM hint keeps 180 BPM instead of halving to 90");
+    }
 }
 
 void testSfzAsyncSampleRateResyncAndPersistedPath()
@@ -1352,11 +1372,12 @@ void testCrashLogPosixSemantics()
         DuskCrashLog::uninstall("GrooveMindTest", "0.2.0");
     }
 
-    // 2. SA_RESTART set on host handler -> CrashLog MUST preserve SA_RESTART.
+    // 2. SA_RESTART & sa_mask set on host handler -> CrashLog MUST preserve both.
     {
         struct sigaction hostAct{};
         hostAct.sa_handler = &testSigSysHandler;
         sigemptyset(&hostAct.sa_mask);
+        sigaddset(&hostAct.sa_mask, SIGUSR1);
         hostAct.sa_flags = SA_RESTART;
         ::sigaction(SIGSYS, &hostAct, nullptr);
 
@@ -1365,6 +1386,8 @@ void testCrashLogPosixSemantics()
         ::sigaction(SIGSYS, nullptr, &cur);
         check((cur.sa_flags & SA_RESTART) != 0,
               "CrashLog preserves host SA_RESTART flag when set");
+        check(sigismember(&cur.sa_mask, SIGUSR1) == 1,
+              "CrashLog preserves host sa_mask additional blocked signals (SIGUSR1)");
         DuskCrashLog::uninstall("GrooveMindTest", "0.2.0");
     }
 
@@ -1396,6 +1419,771 @@ void testCrashLogPosixSemantics()
 }
 #endif
 
+void testPr1PlayabilityAndCompositionFixes()
+{
+    StyleLibrary styles;
+    DrummerLibrary drummers;
+    FeelEngine feel;
+    GrooveComposer composer;
+
+    // 1. (#5, #12) Opposing user nudges (+25 ms / -25 ms on Alex RF Kicks @ 120 BPM)
+    //    must preserve performed-clock playability without breaking the zero-nudge case.
+    {
+        const auto& alex = drummers.get(0);
+        CompositionContext ctx{};
+        ctx.styleIndex = 0; ctx.drummerIndex = 0; ctx.bpm = 120.0;
+        ctx.enableGrooveLayer = false; ctx.enableAccentLayer = false; ctx.enableFillLayer = false;
+
+        UserBarEditSet nudged{};
+        UserLimbEdit k4{}; k4.step = 4; k4.limb = Limb::RightFoot; k4.piece = DrumPiece::Kick;
+        k4.velocity = 0.9f; k4.timingOffsetMs = +25.0f; k4.addHit = true; k4.active = true;
+        UserLimbEdit k5{}; k5.step = 5; k5.limb = Limb::RightFoot; k5.piece = DrumPiece::Kick;
+        k5.velocity = 0.9f; k5.timingOffsetMs = -25.0f; k5.addHit = true; k5.active = true;
+        nudged.upsert(k4); nudged.upsert(k5);
+
+        ComposedBar bar{};
+        composer.composeBar(ctx, styles, drummers, feel, &nudged, bar);
+        check(bar.count == 2 && LimbSimulator::verifyPlayablePerformed(bar, alex, 120.0),
+              "FeelEngine preserves 4-limb performed playability under opposing user timing nudges");
+    }
+
+    // 2. (#7) Disabled families must emit ZERO fill hits across all styles/vocabularies.
+    {
+        CompositionContext ctx{};
+        ctx.fillActive = true; ctx.fillLengthBeats = 4; ctx.fillIntensity = 1.0f;
+        ctx.familyEnabled = { false, false, false, false, false };
+        for (int s = 0; s < styles.count(); ++s)
+        {
+            ctx.styleIndex = s;
+            ComposedBar bar{};
+            composer.composeBar(ctx, styles, drummers, feel, nullptr, bar);
+            check(bar.count == 0, "Disabled drum families emit zero events even during active fills");
+        }
+    }
+
+    // 3. (#8) Muting RightHand on open-handed drummer Casey must NOT delete Casey's LH hi-hat.
+    {
+        int caseyIdx = -1;
+        for (int d = 0; d < drummers.count(); ++d)
+            if (drummers.get(d).openHandedGroove) { caseyIdx = d; break; }
+        check(caseyIdx >= 0, "Open-handed drummer exists for resolved-limb mute test");
+        if (caseyIdx >= 0)
+        {
+            CompositionContext ctx{};
+            ctx.styleIndex = 0; ctx.drummerIndex = caseyIdx; ctx.bpm = 120.0;
+            ComposedBar base{};
+            composer.composeBar(ctx, styles, drummers, feel, nullptr, base);
+            bool baseHasLhHatAt2 = false;
+            for (int i = 0; i < base.count; ++i)
+                if (base.events[static_cast<size_t>(i)].stepIndex == 2
+                    && base.events[static_cast<size_t>(i)].limb == Limb::LeftHand
+                    && pieceToFamily(base.events[static_cast<size_t>(i)].piece) == DrumFamily::HiHat)
+                    baseHasLhHatAt2 = true;
+
+            UserBarEditSet muteRh{};
+            UserLimbEdit m{}; m.step = 2; m.limb = Limb::RightHand; m.muteProcedural = true; m.active = true;
+            muteRh.upsert(m);
+            ComposedBar after{};
+            composer.composeBar(ctx, styles, drummers, feel, &muteRh, after);
+            bool afterHasLhHatAt2 = false;
+            for (int i = 0; i < after.count; ++i)
+                if (after.events[static_cast<size_t>(i)].stepIndex == 2
+                    && after.events[static_cast<size_t>(i)].limb == Limb::LeftHand
+                    && pieceToFamily(after.events[static_cast<size_t>(i)].piece) == DrumFamily::HiHat)
+                    afterHasLhHatAt2 = true;
+            check(!baseHasLhHatAt2 || afterHasLhHatAt2,
+                  "Muting RightHand preserves open-handed drummer's resolved LeftHand hi-hat");
+        }
+    }
+
+    // 4. (#10) Layer priority UserEdit > Groove across the stroke-conflict interval (Alex @ 155 BPM).
+    {
+        CompositionContext ctx{};
+        ctx.styleIndex = 0; ctx.drummerIndex = 0; ctx.bpm = 155.0;
+        UserBarEditSet edits{};
+        UserLimbEdit uk{}; uk.step = 1; uk.limb = Limb::RightFoot; uk.piece = DrumPiece::Kick;
+        uk.velocity = 0.92f; uk.addHit = true; uk.active = true;
+        edits.upsert(uk);
+
+        ComposedBar bar{};
+        composer.composeBar(ctx, styles, drummers, feel, &edits, bar);
+        bool sawUserKickAt1 = false;
+        bool sawGrooveKickAt0 = false;
+        for (int i = 0; i < bar.count; ++i)
+        {
+            const auto& ev = bar.events[static_cast<size_t>(i)];
+            if (ev.stepIndex == 1 && ev.piece == DrumPiece::Kick && ev.layer == EventLayer::UserEdit)
+                sawUserKickAt1 = true;
+            if (ev.stepIndex == 0 && ev.piece == DrumPiece::Kick && ev.layer == EventLayer::Groove)
+                sawGrooveKickAt0 = true;
+        }
+        check(sawUserKickAt1 && !sawGrooveKickAt0,
+              "LimbSimulator gives UserEdit priority over Groove across stroke-rate conflict interval");
+    }
+
+    // 5. (#11) Cross-bar limb boundary prevents RF Kick at bar0:step15 + bar1:step0 @ 155 BPM.
+    {
+        const auto& alex = drummers.get(0);
+        CompositionContext ctx{};
+        ctx.styleIndex = 0; ctx.drummerIndex = 0; ctx.bpm = 155.0;
+        ctx.enableGrooveLayer = false; ctx.enableAccentLayer = false; ctx.enableFillLayer = false;
+
+        UserBarEditSet e0{};
+        UserLimbEdit k15{}; k15.step = 15; k15.limb = Limb::RightFoot; k15.piece = DrumPiece::Kick;
+        k15.velocity = 0.9f; k15.addHit = true; k15.active = true;
+        e0.upsert(k15);
+        ComposedBar bar0{};
+        composer.composeBar(ctx, styles, drummers, feel, &e0, bar0);
+        const auto boundary = LimbSimulator::extractTerminalState(bar0, alex, 155.0, true);
+
+        UserBarEditSet e1{};
+        UserLimbEdit k0{}; k0.step = 0; k0.limb = Limb::RightFoot; k0.piece = DrumPiece::Kick;
+        k0.velocity = 0.9f; k0.addHit = true; k0.active = true;
+        e1.upsert(k0);
+        ComposedBar bar1{};
+        composer.composeBar(ctx, styles, drummers, feel, &e1, bar1, &boundary);
+        check(bar1.count == 0 && LimbSimulator::verifyPlayablePerformed(bar1, alex, 155.0, &boundary),
+              "Cross-bar LimbBoundaryState enforces foot stroke-rate limit across barline");
+    }
+
+    // 6. (#15) Post-repetition-fill crash fires on the final bar of a 5-bar part.
+    {
+        SongArranger arr;
+        while (arr.partCount() > 1) arr.removePart(arr.partCount() - 1);
+        SongPart p{};
+        p.sectionIndex = 1; p.bars = 5; p.transitionFill = false; p.repetitionFillEvery = 4;
+        arr.part(0) = p;
+        const auto d3 = arr.evaluateBar(3);
+        const auto d4 = arr.evaluateBar(4);
+        check(d3.triggerFill && d4.crashOnDownbeat,
+              "SongArranger triggers post-repetition downbeat crash on final bar of 5-bar part");
+    }
+
+    // 7. (#16) LiveLoop playback indexes relative to capture originBar.
+    {
+        LiveLoopBuffer ll;
+        ll.clear();
+        ll.setLengthBars(2);
+        ll.setOriginBar(5);
+        ComposedBar b5{}, b6{};
+        b5.barIndex = 5; b6.barIndex = 6;
+        ll.storeBar(0, b5);
+        ll.storeBar(1, b6);
+        ll.setActive(true);
+        check(ll.getBarForPlayback(5).barIndex == 5 && ll.getBarForPlayback(6).barIndex == 6,
+              "LiveLoopBuffer indexes playback relative to capture origin bar");
+    }
+
+    // 8. (#1, #3, #4, #22) Expansion override clear, LiveLoop edit playability, in-block note-off, rolling LiveLoop.
+    {
+        DrummerEngine eng;
+        eng.prepare(48000.0, 4096);
+
+        // #1: Clear expansion override when reselecting the stored built-in parameter value (0).
+        EngineCommand expCmd{};
+        expCmd.kind = EngineCommandKind::SetExpansionStyleIndex;
+        expCmd.a = 5;
+        eng.postCommand(expCmd);
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(4096, 0.0f);
+            oR[static_cast<size_t>(b)].assign(4096, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer midiOut;
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
+        check(eng.getTelemetry().styleIndex == 5, "Expansion style override activates");
+        eng.setParameter(PARAM_STYLE, 0.0f); // Same built-in value as before!
+        check(eng.getTelemetry().styleIndex == 0,
+              "Reselecting stored built-in Style clears expansion style override");
+
+        // #4: 4096-sample block @ 48 kHz (85 ms > 50 ms gate) must emit note-off in same block!
+        eng.processBlock(nullptr, nullptr, pL, pR, 4096, midiOut, true, 120.0, 0.0);
+        bool sawNoteOn0 = false, sawInBlockNoteOff = false;
+        for (int i = 0; i < midiOut.size(); ++i)
+        {
+            const uint8_t st = midiOut[i].data[0] & 0xF0u;
+            if (st == 0x90u && midiOut[i].data[2] > 0 && midiOut[i].sampleOffset < 512)
+                sawNoteOn0 = true;
+            if (st == 0x80u && midiOut[i].sampleOffset >= 2300 && midiOut[i].sampleOffset < 4096)
+                sawInBlockNoteOff = true;
+        }
+        check(sawNoteOn0 && sawInBlockNoteOff,
+              "DrummerEngine emits MIDI note-off inside current block when duration fits within block");
+
+        // #22: Rolling background capture refreshes to bars 4 & 5 before LiveLoop is enabled.
+        DrummerEngine engRoll;
+        engRoll.prepare(48000.0, 512);
+        for (int bar = 0; bar <= 5; ++bar)
+            engRoll.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 120.0, static_cast<double>(bar) * 4.0);
+        engRoll.setParameter(PARAM_LIVELOOP_ENABLED, 1.0f);
+        engRoll.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 120.0, 24.0); // bar 6 -> replays slot 0 (bar 4)
+        const auto r0 = engRoll.getDisplayBarSnapshot();
+        engRoll.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 120.0, 28.0); // bar 7 -> replays slot 1 (bar 5)
+        const auto r1 = engRoll.getDisplayBarSnapshot();
+        check(r0.barIndex == 4 && r1.barIndex == 5,
+              "Rolling background LiveLoop captures most recent bars (4 & 5) rather than stale early bars");
+
+        // #3: LiveLoop edits at 300 BPM run through LimbSimulator playability check.
+        EngineCommand ed0{}; ed0.kind = EngineCommandKind::UpsertLimbEdit;
+        ed0.limbEdit.step = 0; ed0.limbEdit.limb = Limb::RightFoot; ed0.limbEdit.piece = DrumPiece::Kick;
+        ed0.limbEdit.velocity = 0.9f; ed0.limbEdit.addHit = true; ed0.limbEdit.active = true;
+        EngineCommand ed1 = ed0; ed1.limbEdit.step = 1;
+        engRoll.postCommand(ed0);
+        engRoll.postCommand(ed1);
+        engRoll.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 300.0, 32.0);
+        const auto llEdited = engRoll.getDisplayBarSnapshot();
+        check(LimbSimulator::verifyPlayablePerformed(llEdited, engRoll.drummers().get(0), 300.0),
+              "User edits overlaid onto a frozen LiveLoop pass 4-limb playability validation");
+    }
+
+    // 9. Same-bar recomposition (parameter change mid-bar) retains the incoming
+    //    cross-bar limb boundary instead of dropping it.
+    {
+        DrummerEngine eng;
+        eng.prepare(48000.0, 512);
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        EngineCommand lyr{}; lyr.kind = EngineCommandKind::SetLayerFlags; lyr.a = 0;
+        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetFeelVariations; fv.f0 = 0.0f; fv.f1 = 0.0f;
+        eng.postCommand(lyr);
+        eng.postCommand(fv);
+        eng.setParameter(PARAM_GROOVE, 0.0f);
+        eng.setParameter(PARAM_PUSH_PULL, 0.0f);
+        eng.setParameter(PARAM_SWING, 0.0f);
+
+        MidiEventBuffer midiOut;
+        EngineCommand e15{}; e15.kind = EngineCommandKind::UpsertLimbEdit;
+        e15.limbEdit.step = 15; e15.limbEdit.limb = Limb::RightFoot; e15.limbEdit.piece = DrumPiece::Kick;
+        e15.limbEdit.velocity = 0.9f; e15.limbEdit.addHit = true; e15.limbEdit.active = true;
+        EngineCommand e0 = e15; e0.limbEdit.step = 0;
+        eng.postCommand(e15);
+        eng.postCommand(e0);
+
+        // Advance host PPQ continuously across bar 0 into bar 1 so the engine sees
+        // sequential bars (a jump would be treated as a host seek and reset limbs).
+        const double sr = 48000.0;
+        const double beatsPerBlock = 512.0 * 155.0 / (60.0 * sr);
+        double ppq = 0.0;
+        while (ppq < 4.0)
+        {
+            eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 155.0, ppq);
+            ppq += beatsPerBlock;
+        }
+        // At least one block into bar 1.
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 155.0, ppq);
+        ppq += beatsPerBlock;
+        const auto firstBar1 = eng.getDisplayBarSnapshot();
+        bool earlyKickBefore = false;
+        for (int i = 0; i < firstBar1.count; ++i)
+        {
+            const auto& ev = firstBar1.events[static_cast<size_t>(i)];
+            if (ev.stepIndex == 0 && ev.piece == DrumPiece::Kick)
+                earlyKickBefore = true;
+        }
+
+        eng.setParameter(PARAM_COMPLEXITY, 0.7f); // forces same-bar recomposition
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 155.0, ppq);
+        const auto secondBar1 = eng.getDisplayBarSnapshot();
+        bool earlyKickAfter = false;
+        for (int i = 0; i < secondBar1.count; ++i)
+        {
+            const auto& ev = secondBar1.events[static_cast<size_t>(i)];
+            if (ev.stepIndex == 0 && ev.piece == DrumPiece::Kick)
+                earlyKickAfter = true;
+        }
+        check(!earlyKickBefore && !earlyKickAfter,
+              "Same-bar recomposition retains the incoming cross-bar limb boundary");
+    }
+
+    // 10. A newer UserEdit for the same step+limb replaces the frozen UserEdit
+    //     already stored inside a captured LiveLoop.
+    {
+        DrummerEngine eng;
+        eng.prepare(48000.0, 512);
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer midiOut;
+        EngineCommand lyr{}; lyr.kind = EngineCommandKind::SetLayerFlags; lyr.a = 0;
+        EngineCommand ed{}; ed.kind = EngineCommandKind::UpsertLimbEdit;
+        ed.limbEdit.step = 4; ed.limbEdit.limb = Limb::RightHand; ed.limbEdit.piece = DrumPiece::Snare;
+        ed.limbEdit.velocity = 0.9f; ed.limbEdit.addHit = true; ed.limbEdit.active = true;
+        EngineCommand cap{}; cap.kind = EngineCommandKind::CaptureLiveLoop;
+        eng.postCommand(lyr);
+        eng.postCommand(ed);
+        eng.postCommand(cap);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
+
+        // Replace the captured right-hand snare at step 4 with a high tom.
+        EngineCommand ed2 = ed;
+        ed2.limbEdit.piece = DrumPiece::TomHigh;
+        eng.postCommand(ed2);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
+        const auto bar = eng.getDisplayBarSnapshot();
+        bool sawSnare4 = false, sawTom4 = false;
+        for (int i = 0; i < bar.count; ++i)
+        {
+            const auto& ev = bar.events[static_cast<size_t>(i)];
+            if (ev.stepIndex == 4 && ev.limb == Limb::RightHand && ev.layer == EventLayer::UserEdit)
+            {
+                if (ev.piece == DrumPiece::Snare) sawSnare4 = true;
+                if (ev.piece == DrumPiece::TomHigh) sawTom4 = true;
+            }
+        }
+        check(sawTom4 && !sawSnare4,
+              "Newer UserEdit replaces the frozen LiveLoop UserEdit at the same step+limb");
+    }
+}
+
+void testPr1SfzSecurityRoutingAndKeymapFixes()
+{
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_pr1_sfz";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // 1. (#32 CWE-400) Cyclic #include must be rejected immediately with limitExceeded.
+    const auto cycleSfz = tmpDir / "cycle.sfz";
+    {
+        std::ofstream ofs(cycleSfz);
+        ofs << "#include \"cycle.sfz\"\n<region> key=36 sample=k.wav\n";
+    }
+    const auto cycPrep = SfzDrumSampler::preprocessDrumSfz(cycleSfz);
+    check(cycPrep.limitExceeded, "SFZ preprocessor detects and rejects cyclic #include DoS");
+    SfzDrumSampler sampler;
+    sampler.prepare(48000.0, 512);
+    std::string err;
+    check(!sampler.loadSfzFileSync(cycleSfz, KitKeymap::GM, &err),
+          "SfzDrumSampler::loadSfzFileSync rejects cyclic #include SFZ cleanly");
+
+    // 2. (#33) Single-line multi-region SFZ injects output= inside each owning <region>.
+    const auto inlineSfz = tmpDir / "inline_regions.sfz";
+    {
+        std::ofstream ofs(inlineSfz);
+        ofs << "<region> key=36 sample=k.wav <region> key=38 sample=s.wav\n";
+    }
+    const auto inPrep = SfzDrumSampler::preprocessDrumSfz(inlineSfz, KitKeymap::GM);
+    const size_t posReg2 = inPrep.routedSfzText.find("<region>", 1);
+    const size_t posOut1 = inPrep.routedSfzText.find("output=1");
+    const size_t posOut2 = inPrep.routedSfzText.find("output=2");
+    check(posReg2 != std::string::npos && posOut1 != std::string::npos && posOut2 != std::string::npos
+          && posOut1 < posReg2 && posOut2 > posReg2,
+          "SFZ preprocessor inserts output= within each <region> boundary on single-line SFZ");
+
+    // 2b. Injected routing must land before a trailing // comment, not inside it.
+    const auto commentSfz = tmpDir / "comment_region.sfz";
+    {
+        std::ofstream ofs(commentSfz);
+        ofs << "<region> key=38 sample=s.wav // snare\n";
+    }
+    const auto cmtPrep = SfzDrumSampler::preprocessDrumSfz(commentSfz, KitKeymap::GM);
+    const size_t posCmt = cmtPrep.routedSfzText.find("// snare");
+    const size_t posCmtOut = cmtPrep.routedSfzText.find("output=2");
+    check(posCmtOut != std::string::npos && (posCmt == std::string::npos || posCmtOut < posCmt),
+          "SFZ preprocessor inserts output= before a trailing // comment on a region line");
+
+    // 3. (#25) SMDrums AuxPerc note round-trips cleanly without colliding with Crash1.
+    const uint8_t smAuxNote = pieceToMidiNote(DrumPiece::AuxPerc, KitKeymap::SMDrums);
+    check(midiNoteToPiece(smAuxNote, KitKeymap::SMDrums) == DrumPiece::AuxPerc,
+          "SMDrums AuxPerc MIDI note round-trips to AuxPerc without Crash1 collision");
+
+    // 4. (#26) Relative path starting with mappings/ is filtered as internal mapping subfile.
+    check(dusk_sfz::isInternalMappingSubfile("mappings/kick.sfz")
+          && dusk_sfz::isInternalMappingSubfile("Programs/mappings/snare.sfz"),
+          "DuskSfzLibrary filters leading and nested mappings/ SFZ subfiles");
+
+    // 5. String-form MiniPak kit entries infer their keymap hint from the path
+    //    (matching automatic discovery) while explicit manifest keymaps win.
+    {
+        const auto pakDir = tmpDir / "TestPak.gmpak";
+        std::filesystem::create_directories(pakDir / "sm_drums", ec);
+        {
+            std::ofstream ofs(pakDir / "manifest.json");
+            ofs << "{\"id\":\"test.pak\",\"name\":\"Test Pak\",\"kits\":[\"sm_drums/kit.sfz\"]}\n";
+        }
+        {
+            std::ofstream ofs(pakDir / "sm_drums" / "kit.sfz");
+            ofs << "<region> key=38 sample=s.wav\n";
+        }
+        StyleLibrary sl;
+        DrummerLibrary dl;
+        ExpansionManager em;
+        std::string emErr;
+        check(em.loadMiniPak(pakDir, sl, dl, &emErr),
+              "MiniPak with string-form kit entry loads");
+        bool sawSmKeymap = false;
+        for (const auto& k : em.kits())
+            if (k.sfzPath.filename() == "kit.sfz" && k.keymapHint == KitKeymap::SMDrums)
+                sawSmKeymap = true;
+        check(sawSmKeymap,
+              "String-form MiniPak kit entry infers SM Drums keymap hint from its path");
+    }
+
+    // 5b. Keyless <region> blocks inherit key routing from <global> and <group>.
+    {
+        const auto inheritSfz = tmpDir / "inherited_key.sfz";
+        {
+            std::ofstream ofs(inheritSfz);
+            ofs << "<global> key=38\n<region> sample=s.wav\n<group> key=36\n<region> sample=k.wav\n";
+        }
+        const auto inhPrep = SfzDrumSampler::preprocessDrumSfz(inheritSfz, KitKeymap::GM);
+        const size_t r1 = inhPrep.routedSfzText.find("<region>");
+        const size_t r2 = inhPrep.routedSfzText.find("<region>", r1 + 1);
+        const size_t o1 = inhPrep.routedSfzText.find("output=2");
+        const size_t o2 = inhPrep.routedSfzText.find("output=1", r2);
+        check(r1 != std::string::npos && r2 != std::string::npos
+              && o1 != std::string::npos && o1 > r1 && o1 < r2
+              && o2 != std::string::npos && o2 > r2,
+              "SFZ preprocessor routes keyless regions via inherited <global>/<group> keys");
+    }
+
+#if !defined(_WIN32)
+    // 6. Non-regular include sources (e.g. /dev/zero, which never returns a
+    //    newline) are rejected before any unbounded read is attempted.
+    {
+        const auto devZeroSfz = tmpDir / "devzero.sfz";
+        {
+            std::ofstream ofs(devZeroSfz);
+            ofs << "#include \"/dev/zero\"\n<region> key=36 sample=k.wav\n";
+        }
+        const auto dzPrep = SfzDrumSampler::preprocessDrumSfz(devZeroSfz);
+        check(dzPrep.limitExceeded,
+              "SFZ preprocessor rejects non-regular #include sources (/dev/zero)");
+    }
+#endif
+
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+void testPr1MidiExportAndWorkstationStatePersistence()
+{
+    // 1. (#13) End-of-Track delta reaches full exported bar timeline end (including trailing empty bars).
+    {
+        ComposedBar b0{}, b1{};
+        b0.barLengthBeats = 4.0; b1.barLengthBeats = 4.0;
+        DrumEvent hit{};
+        hit.beatPosition = 0.0; hit.playedBeat = 0.0;
+        hit.piece = DrumPiece::Kick; hit.limb = Limb::RightFoot; hit.velocity = 0.9f;
+        b0.add(hit);
+        const auto smf = MidiFileWriter::buildSmfFromBars({ b0, b1 }, 120.0, KitKeymap::GM, "EOT Test");
+
+        // Parse MTrk delta-time sum up to 0xFF 0x2F 0x00 (End of Track).
+        size_t pos = 14 + 8; // skip MThd(14) + MTrk header(8)
+        uint32_t totalTicks = 0;
+        bool foundEot = false;
+        while (pos < smf.size())
+        {
+            uint32_t delta = 0;
+            while (pos < smf.size())
+            {
+                const uint8_t byte = smf[pos++];
+                delta = (delta << 7) | (byte & 0x7Fu);
+                if ((byte & 0x80u) == 0) break;
+            }
+            totalTicks += delta;
+            if (pos >= smf.size()) break;
+            const uint8_t st = smf[pos++];
+            if (st == 0xFF)
+            {
+                if (pos + 1 >= smf.size()) break;
+                const uint8_t metaType = smf[pos++];
+                uint32_t len = 0;
+                while (pos < smf.size())
+                {
+                    const uint8_t b = smf[pos++];
+                    len = (len << 7) | (b & 0x7Fu);
+                    if ((b & 0x80u) == 0) break;
+                }
+                if (metaType == 0x2F) { foundEot = true; break; }
+                pos += len;
+            }
+            else if ((st & 0xF0u) == 0x90u || (st & 0xF0u) == 0x80u)
+            {
+                pos += 2;
+            }
+        }
+        check(foundEot && totalTicks == 2u * 4u * MidiFileWriter::kPpq,
+              "MidiFileWriter places End-of-Track at full bar timeline end (preserving trailing empty bars)");
+
+        // MidiFileReader must report the same full timeline duration (2 bars @ 120 BPM = 4 s).
+        const auto eotMid = std::filesystem::temp_directory_path() / "groovemind_test_eot.mid";
+        check(MidiFileWriter::writeBytesToFile(eotMid, smf), "Write EOT test SMF");
+        std::vector<PatternMidiEvent> eotEvs;
+        double eotDur = 0.0;
+        check(MidiFileReader::readNoteEvents(eotMid, eotEvs, eotDur), "Parse EOT test SMF");
+        check(std::abs(eotDur - 4.0) < 0.05,
+              "MidiFileReader reports full timeline duration including trailing empty bars (EOT)");
+        std::error_code eotEc;
+        std::filesystem::remove(eotMid, eotEc);
+    }
+
+    // 2. (#23) LiveLoop MIDI export includes active UserEdit hits overlaid after capture.
+    {
+        DrummerEngine eng;
+        eng.prepare(48000.0, 512);
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer m;
+        EngineCommand cap{}; cap.kind = EngineCommandKind::CaptureLiveLoop;
+        eng.postCommand(cap);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, m, true, 120.0, 0.0);
+
+        // Add distinctive AuxPerc (GM note 54) edit AFTER capture.
+        EngineCommand addEd{}; addEd.kind = EngineCommandKind::UpsertLimbEdit;
+        addEd.limbEdit.step = 2; addEd.limbEdit.limb = Limb::LeftHand;
+        addEd.limbEdit.piece = DrumPiece::AuxPerc; addEd.limbEdit.velocity = 0.95f;
+        addEd.limbEdit.addHit = true; addEd.limbEdit.active = true;
+        eng.postCommand(addEd);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, m, true, 120.0, 0.5);
+
+        const auto llSmf = eng.exportLiveLoopMidi();
+        const auto tmpMid = std::filesystem::temp_directory_path() / "groovemind_test_ll_edits.mid";
+        check(MidiFileWriter::writeBytesToFile(tmpMid, llSmf), "Write LiveLoop SMF");
+        std::vector<PatternMidiEvent> evs;
+        double dur = 0.0;
+        check(MidiFileReader::readNoteEvents(tmpMid, evs, dur), "Parse LiveLoop SMF");
+        bool sawNote54 = false;
+        for (const auto& e : evs)
+            if (e.note == 54) sawNote54 = true;
+        check(sawNote54, "exportLiveLoopMidi() includes UserEdit hits added after LiveLoop capture");
+        std::error_code ec;
+        std::filesystem::remove(tmpMid, ec);
+    }
+
+    // 2b. LiveLoop export declines when no LiveLoop has been captured, and MIDI file
+    //     replacement is atomic (existing destination preserved on failed writes).
+    {
+        DrummerEngine engNoCap;
+        engNoCap.prepare(48000.0, 512);
+        check(engNoCap.exportLiveLoopMidi().empty(),
+              "exportLiveLoopMidi() declines (empty) when no LiveLoop has been captured");
+
+        const auto dest = std::filesystem::temp_directory_path() / "groovemind_test_atomic_write.mid";
+        std::vector<uint8_t> payload { 0x4Du, 0x54u, 0x68u, 0x64u };
+        check(MidiFileWriter::writeBytesToFile(dest, payload), "Atomic MIDI write creates destination");
+        check(std::filesystem::exists(dest) && std::filesystem::file_size(dest) == payload.size(),
+              "Atomic MIDI write produces complete file");
+        bool leftoverStaging = false;
+        {
+            const std::string prefix = dest.filename().u8string() + ".tmp.";
+            std::error_code scanEc;
+            for (const auto& entry : std::filesystem::directory_iterator(dest.parent_path(), scanEc))
+            {
+                if (entry.path().filename().u8string().rfind(prefix, 0) == 0)
+                    leftoverStaging = true;
+            }
+        }
+        check(!leftoverStaging,
+              "Atomic MIDI write leaves no temporary file behind");
+        // Failed write (empty bytes) must leave the existing destination intact.
+        check(!MidiFileWriter::writeBytesToFile(dest, {}),
+              "Atomic MIDI write rejects empty payload");
+        check(std::filesystem::exists(dest) && std::filesystem::file_size(dest) == payload.size(),
+              "Failed MIDI write preserves the existing destination file");
+        std::vector<uint8_t> payload2 { 0x01u, 0x02u };
+        check(MidiFileWriter::writeBytesToFile(dest, payload2)
+                  && std::filesystem::file_size(dest) == payload2.size(),
+              "Atomic MIDI write replaces an existing destination file");
+        std::error_code ec;
+        std::filesystem::remove(dest, ec);
+    }
+
+    // 3. (#38) Full workstation state JSON round-trip & atomic invalid-state rejection.
+    {
+        DrummerEngine engA;
+        engA.prepare(48000.0, 512);
+
+        // Mutate every non-parameter workstation subsystem.
+        engA.mixer().setChannelGainDb(BUS_SNARE, -3.5f);
+        engA.mixer().setChannelPan(BUS_SNARE, 0.35f);
+        engA.mixer().setChannelEq(BUS_SNARE, 4.0f, -2.5f, 3.0f);
+        engA.mixer().setChannelComp(BUS_SNARE, -20.0f, 5.5f, 3.0f);
+        engA.mixer().setChannelDelaySend(BUS_SNARE, 0.65f);
+        auto ds = engA.mixer().getDelaySettings();
+        ds.enabled = true; ds.syncIndex = 2; ds.feedback = 0.62f; ds.pingPong = 0.80f;
+        engA.mixer().setDelaySettings(ds);
+
+        engA.midiMap().assign(99, MidiControlTarget::Swing);
+
+        EngineCommand lyr{}; lyr.kind = EngineCommandKind::SetLayerFlags; lyr.a = 5; // Groove + Fill, Accent OFF
+        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetFeelVariations; fv.f0 = 0.82f; fv.f1 = 0.33f;
+        EngineCommand pt{};  pt.kind  = EngineCommandKind::SetPocketTrim; pt.a = 1; pt.f0 = 9.5f;
+        EngineCommand ed{};  ed.kind  = EngineCommandKind::UpsertLimbEdit;
+        ed.limbEdit.step = 6; ed.limbEdit.limb = Limb::LeftHand; ed.limbEdit.piece = DrumPiece::SnareRimshot;
+        ed.limbEdit.velocity = 0.91f; ed.limbEdit.addHit = true; ed.limbEdit.active = true;
+        EngineCommand ap{};  ap.kind  = EngineCommandKind::AddArrangerPart;
+        ap.songPart.sectionIndex = 4; ap.songPart.bars = 6; ap.songPart.loudnessOverride = 0.42f;
+        engA.postCommand(lyr); engA.postCommand(fv); engA.postCommand(pt); engA.postCommand(ed); engA.postCommand(ap);
+
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer m;
+        engA.processBlock(nullptr, nullptr, pL, pR, 512, m, false, 120.0, 0.0);
+
+        const std::string savedJson = engA.serializeWorkstationStateJson();
+        check(savedJson.size() > 200, "Workstation state serializes cleanly to JSON");
+
+        DrummerEngine engB;
+        engB.prepare(48000.0, 512);
+        // Queue an edit BEFORE restoring; it must be discarded rather than
+        // applied on top of the restored workstation state.
+        EngineCommand preRestore{}; preRestore.kind = EngineCommandKind::UpsertLimbEdit;
+        preRestore.limbEdit.step = 9; preRestore.limbEdit.limb = Limb::RightHand;
+        preRestore.limbEdit.piece = DrumPiece::Snare; preRestore.limbEdit.velocity = 0.8f;
+        preRestore.limbEdit.addHit = true; preRestore.limbEdit.active = true;
+        engB.postCommand(preRestore);
+        check(engB.applyWorkstationStateJson(savedJson), "Workstation state JSON restores into fresh engine");
+        // Immediate readback BEFORE processBlock() must be byte-for-byte deterministic!
+        check(engB.serializeWorkstationStateJson() == savedJson,
+              "Immediate getState() after setState() is byte-for-byte identical before audio runs");
+
+        // Reject malformed/wrong-typed JSON atomically without mutating restored state.
+        check(!engB.applyWorkstationStateJson("{\"version\":1,\"layers\":{\"groove\":\"bad\"}}"),
+              "Malformed workstation state JSON is rejected atomically");
+
+        engB.processBlock(nullptr, nullptr, pL, pR, 512, m, false, 120.0, 0.0);
+        const auto chB = engB.mixer().getChannelSettings(BUS_SNARE);
+        check(std::abs(chB.gainDb - (-3.5f)) < 1e-3f && std::abs(chB.eqLowDb - 4.0f) < 1e-3f
+              && std::abs(chB.delaySend - 0.65f) < 1e-3f,
+              "Restored mixer channel settings survive project reload");
+        check(engB.mixer().getDelaySettings().syncIndex == 2 && std::abs(engB.mixer().getDelaySettings().feedback - 0.62f) < 1e-3f,
+              "Restored mixer delay settings survive project reload");
+        check(engB.midiMap().ccForTarget(MidiControlTarget::Swing) == 99,
+              "Restored learned MIDI CC mappings survive project reload");
+        check(!engB.accentLayerEnabled() && engB.grooveLayerEnabled() && engB.fillLayerEnabled()
+              && std::abs(engB.pocketTrimMs(DrumFamily::Snare) - 9.5f) < 1e-3f,
+              "Restored layer flags and pocket trims survive project reload");
+        check(engB.getArrangerSnapshot().partCount() == engA.getArrangerSnapshot().partCount()
+              && engB.getUserEditsSnapshot().find(6, Limb::LeftHand) != nullptr,
+              "Restored Arranger parts and Limb Bar Editor edits survive project reload");
+        check(engB.getUserEditsSnapshot().find(9, Limb::RightHand) == nullptr,
+              "Commands queued before a workstation restore are discarded");
+    }
+
+    // 4. (#31) MiniJson narrowing range checks reject out-of-range doubles cleanly.
+    {
+        JsonValue v;
+        check(MiniJsonParser::parse("{\"big\": 1e100}", v), "Parse large finite JSON double");
+        check(v.get("big").asInt(7) == 7 && v.get("big").asFloat(3.5f) == 3.5f,
+              "MiniJson rejects out-of-range double narrowing to int/float and returns fallback");
+    }
+}
+
+void testPr1AnalyzerMixerAndExtractorFixes()
+{
+    // 1. (#19, #20) AudioAnalyzer onset latch counts step once & warm-up confidence doesn't collapse after 2s.
+    {
+        AudioAnalyzer az;
+        az.prepare(48000.0, 512);
+        std::vector<float> step(512, 0.5f);
+        // Feed 2.5 seconds of constant 0.5f step (235 blocks of 512 samples).
+        for (int blk = 0; blk < 235; ++blk)
+            az.processBlock(step.data(), step.data(), 512, 120.0, static_cast<double>(blk) * 0.02);
+        const auto res = az.getAnalysis();
+        check(res.onsetDensity < 0.20f,
+              "AudioAnalyzer onset latch counts a single step transition once rather than once per chunk");
+        check(res.confidence > 0.90f,
+              "AudioAnalyzer confidence stays near 1.0 after 2s onset window resets");
+    }
+
+    // 2. (#24) DrumMixer mute clears underlying meter state so unmuting silent bus does not flash stale peak.
+    {
+        DrumMixer mix;
+        mix.prepare(48000.0, 512);
+        std::array<std::vector<float>, kNumMixerBuses> inL, inR, outL, outR;
+        float* piL[kNumMixerBuses]; float* piR[kNumMixerBuses];
+        float* poL[kNumMixerBuses]; float* poR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            inL[static_cast<size_t>(b)].assign(512, 0.0f); inR[static_cast<size_t>(b)].assign(512, 0.0f);
+            outL[static_cast<size_t>(b)].assign(512, 0.0f); outR[static_cast<size_t>(b)].assign(512, 0.0f);
+            piL[b] = inL[static_cast<size_t>(b)].data(); piR[b] = inR[static_cast<size_t>(b)].data();
+            poL[b] = outL[static_cast<size_t>(b)].data(); poR[b] = outR[static_cast<size_t>(b)].data();
+        }
+        std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.8f);
+        std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.8f);
+        mix.process(piL, piR, poL, poR, 512, 120.0);
+        check(mix.getMeters(BUS_KICK).peakL > 0.3f, "Kick bus meter registers loud audio before mute");
+
+        std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.0f);
+        std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.0f);
+        mix.setChannelMute(BUS_KICK, true);
+        mix.process(piL, piR, poL, poR, 512, 120.0);
+        mix.setChannelMute(BUS_KICK, false);
+        mix.process(piL, piR, poL, poR, 512, 120.0);
+        check(mix.getMeters(BUS_KICK).peakL < 0.01f,
+              "Unmuting DrumMixer bus after mute does not flash stale pre-mute meter peak");
+    }
+
+    // 3. (#27) GrooveExtractor fractional count decay preserves exact mean for repeated +10 ms hits.
+    {
+        GrooveExtractor ge;
+        ge.prepare(48000.0);
+        ge.setAdaptationRate(1.0f);
+        const double samplesPerBar = 96000.0; // 120 BPM @ 48 kHz
+        const double plus10ms = 480.0;        // +10 ms @ 48 kHz
+        for (int bar = 0; bar < 6; ++bar)
+        {
+            const double barStart = static_cast<double>(bar) * samplesPerBar;
+            ge.notifyBarStart(barStart);
+            TransientEvent tr{};
+            tr.timeInSamples = barStart + plus10ms;
+            tr.strength = 0.8f;
+            ge.addTransient(tr, 120.0, barStart);
+        }
+        ge.notifyBarStart(6.0 * samplesPerBar);
+        const float offMs = ge.getExtractedGroove().timingOffsets[0];
+        check(std::abs(offMs - 10.0f) < 0.5f,
+              "GrooveExtractor fractional accumulator decay preserves exact +10 ms mean without bias");
+    }
+
+    // 4. (#37) TransientDetector attack strength discriminates quiet (0.4) vs loud (0.95) steps.
+    {
+        TransientDetector detQuiet, detLoud;
+        detQuiet.prepare(44100.0, 512);
+        detLoud.prepare(44100.0, 512);
+        std::vector<float> quiet(512, 0.0f), loud(512, 0.0f);
+        std::fill(quiet.begin() + 64, quiet.end(), 0.40f);
+        std::fill(loud.begin()  + 64, loud.end(),  0.95f);
+        TransientEvent evQ[8], evL[8];
+        const size_t nQ = detQuiet.processStereo(quiet.data(), quiet.data(), 512, evQ, 8);
+        const size_t nL = detLoud.processStereo(loud.data(), loud.data(), 512, evL, 8);
+        check(nQ >= 1 && nL >= 1 && evL[0].strength > evQ[0].strength + 0.35f,
+              "TransientDetector attack strength differentiates quiet (0.4) vs loud (0.95) attacks");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1421,10 +2209,14 @@ int main()
 #if !defined(_WIN32)
     testCrashLogPosixSemantics();
 #endif
+    testPr1PlayabilityAndCompositionFixes();
+    testPr1SfzSecurityRoutingAndKeymapFixes();
+    testPr1MidiExportAndWorkstationStatePersistence();
+    testPr1AnalyzerMixerAndExtractorFixes();
 
     if (gFailures == 0)
     {
-        std::cout << "GrooveMindCoreTest (v0.2.0): ALL 18 TEST SUITES PASSED\n";
+        std::cout << "GrooveMindCoreTest (v0.2.0): ALL 22 TEST SUITES PASSED\n";
         return 0;
     }
     std::cerr << "GrooveMindCoreTest: " << gFailures << " FAILURE(S)\n";

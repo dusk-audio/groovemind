@@ -11,6 +11,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(GrooveMind VERSION 0.2.0 LANGUAGES C CXX)
 
+find_package(Threads REQUIRED)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -160,6 +162,7 @@ target_compile_features(GrooveMindCore PUBLIC cxx_std_17)
 target_compile_definitions(GrooveMindCore PUBLIC
     GROOVEMIND_HAS_DUSK_FIZZ=${GROOVEMIND_HAS_DUSK_FIZZ}
 )
+target_link_libraries(GrooveMindCore PUBLIC Threads::Threads)
 if(GROOVEMIND_HAS_DUSK_FIZZ)
     target_link_libraries(GrooveMindCore PUBLIC sfizz::static)
 endif()
@@ -272,7 +275,10 @@ if(GROOVEMIND_BUILD_TESTS)
     add_executable(GrooveMindCoreTest
         tests/GrooveMindCoreTest.cpp
     )
-    target_link_libraries(GrooveMindCoreTest PRIVATE GrooveMindCore)
+    target_link_libraries(GrooveMindCoreTest PRIVATE GrooveMindCore Threads::Threads)
+    if(NOT WIN32)
+        target_link_libraries(GrooveMindCoreTest PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     target_include_directories(GrooveMindCoreTest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/core"
         "${GM_SHARED_DAF_DIR}"

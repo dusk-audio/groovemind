@@ -43,21 +43,20 @@
 //   * is async-signal-safe in everything WE do. The handler's whole external
 //     call graph, verified by disassembling the built .so, is: open, write,
 //     close, raise, sigaction, sigemptyset, pthread_self, time, strlen,
-//     __errno_location, backtrace and backtrace_symbols_fd. It allocates
-//     nothing, takes no lock of its own, restores errno, and never touches
-//     juce::String or juce::File. The directory is created in install(), on the
-//     message thread, so the handler only opens the file. The previous version
-//     allocated, locked and built juce::Strings, so a heap-corruption crash
-//     deadlocked in the handler and hung the DAW with no log.
+//     __errno_location. It allocates nothing, takes no lock of its own, restores
+//     errno, and never touches juce::String or juce::File. The directory is
+//     created in install(), on the message thread, so the handler only opens
+//     the file. The previous version allocated, locked and built juce::Strings,
+//     so a heap-corruption crash deadlocked in the handler and hung the DAW
+//     with no log.
 //
-//     The honest exception is glibc's backtrace()/backtrace_symbols_fd(): they
-//     walk the loaded-object list and take the dynamic loader lock, so a fault
-//     raised while another thread is inside dlopen() (a plugin scan, say) can
-//     still deadlock there. That is why the record is written in the order it
-//     is: signal, time and the plugin list all reach the file through unbuffered
-//     write() calls BEFORE the backtrace is attempted, so a deadlock in the
-//     unwinder costs the stack, not the whole record. Replacing it with a
-//     self-contained unwinder is the remaining improvement.
+//     POSIX stack frames are deliberately NOT captured: glibc documents
+//     backtrace()/backtrace_symbols_fd() as not async-signal-safe, and both can
+//     take the dynamic loader lock, so a fault raised while another thread is
+//     inside dlopen() (a plugin scan, say) could deadlock there before the host
+//     crash reporter runs. The record is still written in order: signal, time
+//     and the plugin list all reach the file through unbuffered write() calls
+//     before chaining to the host reporter.
 //   * refcounts, and restores the previous disposition when the last instance
 //     goes away, so the handler does not outlive the binary it lives in. The
 //     previous version never uninstalled at all, leaving the process-wide
@@ -81,8 +80,9 @@
 //   * Windows frames are bare addresses; symbolising needs dbghelp, which
 //     allocates and locks. The current DAF release workflows do not ship PDBs,
 //     so those frames have limited diagnostic value until symbols are retained.
-//   * The backtrace step can deadlock against the dynamic loader lock (see
-//     above). Everything except the stack is already on disk when it runs.
+//   * POSIX crash records intentionally contain no stack addresses, because the
+//     only portable unwinder (glibc backtrace) is not async-signal-safe. Windows
+//     records still capture bare frame addresses via CaptureStackBackTrace.
 //   * A handler we chain into that recovers by siglongjmp rather than returning
 //     will make us log that thread's next fault twice. Bounded by the record
 //     cap, and preferred over the alternative; see crashHandler().
@@ -103,6 +103,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -127,6 +128,7 @@
     #include <pthread.h>
     #include <pwd.h>
     #include <spawn.h>
+    #include <sys/stat.h>
     #include <sys/types.h>
     #include <sys/wait.h>
     #include <unistd.h>
@@ -167,12 +169,56 @@ namespace DuskCrashLog
         }
       #endif
 
+    #if ! DUSK_CRASHLOG_WINDOWS
+        // Create a private, user-owned fallback root and refuse anything an
+        // attacker could have pre-created in a shared temporary directory (a
+        // symlink, a directory owned by another user, or one writable by others).
+        inline std::filesystem::path preparePrivateFallbackRoot (const std::filesystem::path& root)
+        {
+            if (root.empty())
+                return {};
+
+            const uid_t uid = ::getuid();
+            if (::mkdir (root.c_str(), 0700) != 0)
+            {
+                if (errno != EEXIST)
+                    return {};
+
+                struct stat st {};
+                if (::lstat (root.c_str(), &st) != 0)
+                    return {};
+                if (! S_ISDIR (st.st_mode) || st.st_uid != uid)
+                    return {};
+                if ((st.st_mode & 0077) != 0)
+                {
+                    // Group/world-writable existing roots could contain files or
+                    // symlinks planted by another user; chmod does not remove them.
+                    // Reject writable roots outright; only tighten non-writable bits.
+                    if ((st.st_mode & 0022) != 0)
+                        return {};
+                    if (::chmod (root.c_str(), 0700) != 0)
+                        return {};
+                    if (::lstat (root.c_str(), &st) != 0 || ! S_ISDIR (st.st_mode)
+                        || st.st_uid != uid || (st.st_mode & 0077) != 0)
+                        return {};
+                }
+            }
+            return root;
+        }
+    #endif
+
         inline std::filesystem::path homeDirectory()
         {
         #if DUSK_CRASHLOG_WINDOWS
             const std::filesystem::path profile = absoluteEnvironmentPath (L"USERPROFILE");
             if (! profile.empty())
                 return profile;
+
+            // Prefer the per-user LOCALAPPDATA tree over a potentially shared
+            // temporary directory when USERPROFILE is unavailable.
+            const std::filesystem::path localAppData = absoluteEnvironmentPath (L"LOCALAPPDATA");
+            if (! localAppData.empty())
+                return localAppData / L"dusk-audio-fallback";
 
             std::error_code ec;
             const std::filesystem::path temporary = std::filesystem::temp_directory_path (ec);
@@ -201,9 +247,10 @@ namespace DuskCrashLog
             std::error_code ec;
             const std::filesystem::path temporary = std::filesystem::temp_directory_path (ec);
             const std::string fallbackName = "dusk-audio-" + std::to_string ((unsigned long long) ::getuid());
-            if (! ec && temporary.is_absolute())
-                return temporary / fallbackName;
-            return std::filesystem::path ("/tmp") / fallbackName;
+            const std::filesystem::path root = (! ec && temporary.is_absolute())
+                                                 ? (temporary / fallbackName)
+                                                 : (std::filesystem::path ("/tmp") / fallbackName);
+            return preparePrivateFallbackRoot (root);
         #endif
         }
     }
@@ -220,9 +267,15 @@ namespace DuskCrashLog
                                              : path_detail::homeDirectory() / L"AppData" / L"Roaming";
         return base / L"Dusk Audio";
     #elif defined(__APPLE__)
-        return path_detail::homeDirectory() / "Library" / "Dusk Audio";
+        const std::filesystem::path home = path_detail::homeDirectory();
+        if (home.empty())
+            return {};
+        return home / "Library" / "Dusk Audio";
     #else
-        return path_detail::homeDirectory() / ".config" / "Dusk Audio";
+        const std::filesystem::path home = path_detail::homeDirectory();
+        if (home.empty())
+            return {};
+        return home / ".config" / "Dusk Audio";
     #endif
     }
 
@@ -391,6 +444,15 @@ namespace DuskCrashLog
                                                       std::memory_order_relaxed))
                     return;
             }
+        }
+
+        // Number of crash-handler invocations currently executing. uninstall()
+        // consults this before letting the module unmap, so a host dlclose() cannot
+        // remove code out from under an in-flight handler on another thread.
+        inline std::atomic<int>& activeHandlers() noexcept
+        {
+            static std::atomic<int> instance { 0 };
+            return instance;
         }
 
         // Cap on records per process, sized against the two failure modes it
@@ -653,14 +715,13 @@ namespace DuskCrashLog
             // Everything above is now durably on disk. The unwinder below can
             // deadlock against the dynamic loader lock, so it deliberately runs
             // last: a hang there costs the stack, not the whole record.
-        #if ! DUSK_CRASHLOG_WINDOWS && DUSK_CRASHLOG_HAS_EXECINFO
-            {
-                void* frames[64];
-                const int n = ::backtrace (frames, 64);
-                // backtrace_symbols_fd, unlike backtrace_symbols, writes without
-                // calling malloc. That is the whole reason it is used here.
-                ::backtrace_symbols_fd (frames, n, fd);
-            }
+        #if ! DUSK_CRASHLOG_WINDOWS
+            // No POSIX stack capture: glibc documents backtrace() itself as not
+            // async-signal-safe (it can take the dynamic loader lock), so a fault
+            // while another thread is in dlopen() could hang here before the host
+            // crash reporter runs. Symbolisation belongs outside the crashing process.
+            out.str ("  <stack trace omitted: unwinder is not async-signal-safe>\n");
+            out.flush();
         #elif DUSK_CRASHLOG_WINDOWS
             {
                 void* frames[64];
@@ -689,16 +750,46 @@ namespace DuskCrashLog
             return signals;
         }
 
-        inline struct sigaction* previousActions() noexcept
+        // Predecessor dispositions are published as immutable snapshots and never
+        // mutated afterwards. A handler captures the currently published pointer
+        // with a single atomic load, so a reinstall (uninstall + install) can never
+        // overwrite the sigaction an in-flight invocation is reading. Snapshots are
+        // intentionally retained for the process lifetime (small, bounded by the
+        // number of plugin registrations) so any handler that loaded a pointer can
+        // always dereference it safely, even across a concurrent reinstall.
+        struct PredecessorSnapshot
         {
-            static struct sigaction storage[8] {};
+            std::atomic<bool> consumed { false };
+            struct sigaction  action {};
+        };
+
+        inline std::atomic<PredecessorSnapshot*>* currentPredecessors() noexcept
+        {
+            static std::atomic<PredecessorSnapshot*> storage[8] {};
             return storage;
         }
 
-        inline std::atomic<bool>* previousActionConsumed() noexcept
+        // Publish a new predecessor snapshot for signal slot `sigIndex`.
+        // Returns false if allocation fails; the caller must not arm that signal
+        // without a valid predecessor snapshot.
+        inline bool publishPreviousAction (int sigIndex, const struct sigaction& act) noexcept
         {
-            static std::atomic<bool> storage[8] {};
-            return storage;
+            if (sigIndex < 0 || sigIndex >= 8)
+                return false;
+            PredecessorSnapshot* snap = new (std::nothrow) PredecessorSnapshot();
+            if (snap == nullptr)
+                return false;
+            snap->consumed.store (false, std::memory_order_relaxed);
+            snap->action = act;
+            currentPredecessors()[sigIndex].store (snap, std::memory_order_release);
+            return true;
+        }
+
+        inline PredecessorSnapshot* currentPredecessor (int sigIndex) noexcept
+        {
+            if (sigIndex < 0 || sigIndex >= 8)
+                return nullptr;
+            return currentPredecessors()[sigIndex].load (std::memory_order_acquire);
         }
 
         inline int signalSlot (int sig) noexcept
@@ -729,57 +820,87 @@ namespace DuskCrashLog
             const int slot = signalSlot (sig);
             if (slot >= 0)
             {
-                const struct sigaction& prev = previousActions()[slot];
-
-                // sa_handler and sa_sigaction alias the same storage, and
-                // SIG_DFL/SIG_IGN are 0/1, so testing sa_handler identifies the
-                // two sentinels whichever member is the live one.
-                const bool isDefault = prev.sa_handler == SIG_DFL;
-                const bool isIgnored = prev.sa_handler == SIG_IGN;
-
-                if (! isDefault && ! isIgnored)
+                // Snapshots are immutable and retained for the process lifetime, so
+                // this pointer stays valid for the whole invocation regardless of
+                // concurrent uninstall/install cycles.
+                PredecessorSnapshot* snapshot = currentPredecessor (slot);
+                if (snapshot != nullptr)
                 {
-                    // Preserve POSIX SA_RESETHAND one-shot semantics: if the
-                    // prior handler was installed with SA_RESETHAND, invoke it
-                    // at most once and let any re-raise or subsequent delivery
-                    // fall through to SIG_DFL.
-                    const bool oneShot = (prev.sa_flags & SA_RESETHAND) != 0;
-                    if (! oneShot || ! previousActionConsumed()[slot].exchange (true, std::memory_order_acq_rel))
+                    const struct sigaction prev = snapshot->action;
+
+                    // sa_handler and sa_sigaction alias the same storage, and
+                    // SIG_DFL/SIG_IGN are 0/1, so testing sa_handler identifies the
+                    // two sentinels whichever member is the live one.
+                    const bool isDefault = prev.sa_handler == SIG_DFL;
+                    const bool isIgnored = prev.sa_handler == SIG_IGN;
+
+                    if (! isDefault && ! isIgnored)
                     {
-                        if ((prev.sa_flags & SA_SIGINFO) != 0)
+                        // Preserve POSIX SA_RESETHAND one-shot semantics: if the
+                        // prior handler was installed with SA_RESETHAND, invoke it
+                        // at most once and let any re-raise or subsequent delivery
+                        // fall through to SIG_DFL.
+                        const bool oneShot = (prev.sa_flags & SA_RESETHAND) != 0;
+                        if (! oneShot
+                            || ! snapshot->consumed.exchange (true, std::memory_order_acq_rel))
                         {
-                            if (prev.sa_sigaction != nullptr)
+                            if ((prev.sa_flags & SA_SIGINFO) != 0)
                             {
-                                prev.sa_sigaction (sig, info, context);
+                                if (prev.sa_sigaction != nullptr)
+                                {
+                                    prev.sa_sigaction (sig, info, context);
+                                    return;
+                                }
+                            }
+                            else if (prev.sa_handler != nullptr)
+                            {
+                                prev.sa_handler (sig);
                                 return;
                             }
                         }
-                        else if (prev.sa_handler != nullptr)
-                        {
-                            prev.sa_handler (sig);
-                            return;
-                        }
                     }
-                }
 
-                // SIG_IGN needs splitting by signal, because "ignore" means two
-                // different things here.
-                //
-                // For the four NON-RESUMABLE faults, returning resumes the
-                // faulting instruction, which faults again immediately: an
-                // unkillable spin that re-enters this handler forever. Measured
-                // before this was handled at 35398 records and 34 MB of
-                // crash.log in five seconds. POSIX leaves SIG_IGN undefined for
-                // those, so falling through to the default disposition is both
-                // safe and honest.
-                //
-                // SIGABRT and SIGSYS are different: they resume normally on
-                // return, so a host that sets SIG_IGN for them means it. Forcing
-                // the default there would kill a process solely because a Dusk
-                // plugin happened to be loaded, which is the class of harm this
-                // whole file exists to undo.
-                if (isIgnored && (sig == SIGABRT || sig == SIGSYS))
-                    return;
+                    // SIG_IGN needs splitting by signal, because "ignore" means two
+                    // different things here.
+                    //
+                    // For the four NON-RESUMABLE faults, returning resumes the
+                    // faulting instruction, which faults again immediately: an
+                    // unkillable spin that re-enters this handler forever. Measured
+                    // before this was handled at 35398 records and 34 MB of
+                    // crash.log in five seconds. POSIX leaves SIG_IGN undefined for
+                    // those, so falling through to the default disposition is both
+                    // safe and honest.
+                    //
+                    // SIGABRT and SIGSYS are different: they resume normally on
+                    // return, so a host that sets SIG_IGN for them means it. Forcing
+                    // the default there would kill a process solely because a Dusk
+                    // plugin happened to be loaded, which is the class of harm this
+                    // whole file exists to undo.
+                    //
+                    // The same applies to explicitly generated signals (kill, raise,
+                    // pthread_kill, sigqueue). Compare against the platform's
+                    // generated-delivery constants rather than assuming si_code <= 0:
+                    // Darwin defines SI_USER as a positive value (0x10001), while
+                    // synchronous hardware faults use their own positive fault codes.
+                    // Honouring SIG_IGN for a raised signal preserves the host's
+                    // contract and cannot re-fault in a loop, whereas ignoring a real
+                    // hardware fault would resume the faulting instruction forever.
+                    bool generatedDelivery = false;
+                    if (info != nullptr)
+                    {
+                        const int code = info->si_code;
+                        generatedDelivery = (code == SI_USER)
+                        #if defined(SI_QUEUE)
+                            || (code == SI_QUEUE)
+                        #endif
+                        #if defined(SI_TKILL)
+                            || (code == SI_TKILL)
+                        #endif
+                            ;
+                    }
+                    if (isIgnored && (sig == SIGABRT || sig == SIGSYS || generatedDelivery))
+                        return;
+                }
             }
 
             restoreDefaultAndReraise (sig);
@@ -787,6 +908,14 @@ namespace DuskCrashLog
 
         inline void crashHandler (int sig, siginfo_t* info, void* context) noexcept
         {
+            // Track in-flight handler invocations so uninstall() pins the module
+            // instead of letting the host unmap code while we are still executing.
+            activeHandlers().fetch_add (1, std::memory_order_acq_rel);
+            struct ActiveHandlerGuard
+            {
+                ~ActiveHandlerGuard() { activeHandlers().fetch_sub (1, std::memory_order_acq_rel); }
+            } activeHandlerGuard;
+
             // A signal handler must leave errno exactly as it found it. open(),
             // write() and close() below all set it, and on the resumable-fault
             // path this file supports, the interrupted code could otherwise read
@@ -870,8 +999,22 @@ namespace DuskCrashLog
             return instance;
         }
 
+        inline std::atomic<std::uintptr_t>& filterInstallerThread() noexcept
+        {
+            static std::atomic<std::uintptr_t> instance { 0 };
+            return instance;
+        }
+
         inline LONG WINAPI crashFilter (LPEXCEPTION_POINTERS ep) noexcept
         {
+            // Track in-flight filter invocations so uninstall() pins the module
+            // instead of letting the host unload code while we are still executing.
+            activeHandlers().fetch_add (1, std::memory_order_acq_rel);
+            struct ActiveHandlerGuard
+            {
+                ~ActiveHandlerGuard() { activeHandlers().fetch_sub (1, std::memory_order_acq_rel); }
+            } activeHandlerGuard;
+
             // Same three-way decision as the POSIX handler. This branch used to
             // test `! enterHandler(me)`, which does not even compile against the
             // scoped enum, and conflated a full slot table with self-recursion.
@@ -918,10 +1061,17 @@ namespace DuskCrashLog
 
             // Chain, then let the host / OS reporter run. Never
             // EXCEPTION_EXECUTE_HANDLER, which would swallow the crash.
-            // Spin briefly if another thread is inside the tiny publication
-            // window between SetUnhandledExceptionFilter() and storing prev.
-            for (int spins = 0; spins < 100000 && ! previousFilterReady().load (std::memory_order_acquire); ++spins)
+            // Wait until the installer publishes the predecessor. The installer is
+            // only a few instructions away from storing it; a bounded spin could
+            // expire under preemption and bypass the host filter, so wait while a
+            // publication is actually in progress (and not on this same thread).
+            while (! previousFilterReady().load (std::memory_order_acquire))
+            {
+                const std::uintptr_t installer = filterInstallerThread().load (std::memory_order_acquire);
+                if (installer == 0 || installer == me)
+                    break;
                 YieldProcessor();
+            }
 
             if (previousFilterReady().load (std::memory_order_acquire))
             {
@@ -1003,8 +1153,6 @@ namespace DuskCrashLog
     {
         const std::lock_guard<std::mutex> lock (detail::installLock());
 
-        ++detail::installCount();
-
         // Resolve the log path and create the folder HERE, where allocating and
         // hitting the filesystem is legal. The handler only open()s it.
       #if DUSK_CRASHLOG_WINDOWS
@@ -1016,8 +1164,12 @@ namespace DuskCrashLog
         {
             const auto folder = getLogFolder();
             std::error_code ec;
-            std::filesystem::create_directories (folder, ec);
-            const auto path = getLogFile();
+            if (! folder.empty())
+                std::filesystem::create_directories (folder, ec);
+            // If no safe log folder could be resolved (e.g. no home directory and
+            // the private temporary fallback was rejected), leave the path empty so
+            // the handler's open() fails closed instead of writing to a shared path.
+            const auto path = folder.empty() ? std::filesystem::path {} : getLogFile();
         #if DUSK_CRASHLOG_WINDOWS
             {
                 const std::wstring& wide = path.native();
@@ -1053,20 +1205,12 @@ namespace DuskCrashLog
             }
         }
 
-    #if ! DUSK_CRASHLOG_WINDOWS
-        // backtrace() lazily dlopen()s its unwinder on first use, which
-        // allocates. Force that to happen once here so the handler never does
-        // it, without unwinding again for every plugin instance.
-       #if DUSK_CRASHLOG_HAS_EXECINFO
-        static bool unwinderWarmed = false;
-        if (! unwinderWarmed)
-        {
-            void* warmup[4];
-            (void) ::backtrace (warmup, 4);
-            unwinderWarmed = true;
-        }
-       #endif
+        // Commit the registration count only after all throwing preparation
+        // (path resolution, entry string construction) has succeeded, so a
+        // failed registration cannot leave an uncancelled reference behind.
+        ++detail::installCount();
 
+    #if ! DUSK_CRASHLOG_WINDOWS
         int numSignals = 0;
         const int* signals = detail::handledSignals (numSignals);
 
@@ -1091,13 +1235,17 @@ namespace DuskCrashLog
             // POSIX offers no compare-and-swap for dispositions; a component
             // replacing the same signal between these two calls remains an
             // unavoidable process-wide race.
-            if (::sigaction (signals[i], nullptr, &detail::previousActions()[i]) != 0)
+            struct sigaction prevAction {};
+            if (::sigaction (signals[i], nullptr, &prevAction) != 0)
                 continue;
-            detail::previousActionConsumed()[i].store (false, std::memory_order_release);
+            if (! detail::publishPreviousAction (i, prevAction))
+                continue;
 
             struct sigaction action {};
             action.sa_sigaction = &detail::crashHandler;
-            sigemptyset (&action.sa_mask);
+            // Preserve the host handler's sa_mask so signals it blocks remain
+            // blocked when chainOrDefault() invokes it directly.
+            action.sa_mask = prevAction.sa_mask;
             // SA_ONSTACK is opportunistic, NOT a stack-overflow guarantee: it only
             // does anything if an alternate stack already exists on the faulting
             // thread, and we deliberately do not install one. sigaltstack() is
@@ -1107,14 +1255,11 @@ namespace DuskCrashLog
             // replacing its handler. So: free benefit when the host provides one,
             // and a documented gap when it does not. See KNOWN LIMITS.
             //
-            // SA_NODEFER is deliberately NOT set: the reentrancy guard handles
-            // recursion, and leaving the signal blocked inside the handler is what
-            // stops a fault in our own code looping.
-            //
-            // Preserve the host's SA_RESTART policy per signal rather than
-            // unconditionally forcing it on (which would suppress host EINTR).
+            // Preserve the host's SA_RESTART and SA_NODEFER policies per signal
+            // rather than forcing either on. Recursion safety comes from the
+            // per-thread reentrancy guard, not from signal masking.
             action.sa_flags = SA_SIGINFO | SA_ONSTACK
-                            | (detail::previousActions()[i].sa_flags & SA_RESTART);
+                            | (prevAction.sa_flags & (SA_RESTART | SA_NODEFER));
 
             if (::sigaction (signals[i], &action, nullptr) == 0)
             {
@@ -1127,9 +1272,11 @@ namespace DuskCrashLog
         if (! detail::handlerInstalled())
         {
             detail::previousFilterReady().store (false, std::memory_order_release);
+            detail::filterInstallerThread().store (detail::currentThreadId(), std::memory_order_release);
             const LPTOP_LEVEL_EXCEPTION_FILTER prev = ::SetUnhandledExceptionFilter (&detail::crashFilter);
             detail::previousFilter().store (prev, std::memory_order_release);
             detail::previousFilterReady().store (true, std::memory_order_release);
+            detail::filterInstallerThread().store ((std::uintptr_t) 0, std::memory_order_release);
         }
         detail::handlerInstalled() = true;
     #endif
@@ -1193,13 +1340,18 @@ namespace DuskCrashLog
                 // If the previous action was a SA_RESETHAND one-shot that has
                 // already fired, POSIX left its disposition as SIG_DFL — restore
                 // SIG_DFL instead of re-arming the consumed handler.
-                struct sigaction restoreAct = detail::previousActions()[i];
-                if (detail::previousActionConsumed()[i].load (std::memory_order_acquire))
+                struct sigaction restoreAct {};
+                detail::PredecessorSnapshot* snap = detail::currentPredecessor (i);
+                if (snap != nullptr)
                 {
-                    restoreAct = {};
-                    restoreAct.sa_handler = SIG_DFL;
-                    sigemptyset (&restoreAct.sa_mask);
-                    restoreAct.sa_flags = 0;
+                    restoreAct = snap->action;
+                    if (snap->consumed.load (std::memory_order_acquire))
+                    {
+                        restoreAct = {};
+                        restoreAct.sa_handler = SIG_DFL;
+                        sigemptyset (&restoreAct.sa_mask);
+                        restoreAct.sa_flags = 0;
+                    }
                 }
 
                 if (::sigaction (signals[i], &restoreAct, nullptr) == 0)
@@ -1207,7 +1359,8 @@ namespace DuskCrashLog
                     // Record it per signal, so a later install() re-arms exactly
                     // this one rather than assuming the whole set is still live.
                     detail::installedForSignal()[i] = false;
-                    detail::previousActionConsumed()[i].store (false, std::memory_order_release);
+                    if (snap != nullptr)
+                        snap->consumed.store (false, std::memory_order_release);
                 }
                 else
                 {
@@ -1242,9 +1395,21 @@ namespace DuskCrashLog
         // straight to SIG_DFL, so the host's reporter would never run: exactly
         // the failure this file exists to remove.
         if (fullyUnlinked)
+        {
             detail::handlerInstalled() = false;
+            // Always retain a mapping reference: a thread may already have been
+            // admitted by the kernel to crashHandler/crashFilter without having
+            // incremented activeHandlers() yet. Executables cannot be unloaded, so
+            // the pin only succeeds (and only matters) for shared modules; warn
+            // only when an in-flight invocation is actually at risk.
+            if (! detail::pinContainingModule()
+                && detail::activeHandlers().load (std::memory_order_acquire) > 0)
+                detail::writeModulePinFailureNote();
+        }
         else if (! detail::pinContainingModule())
+        {
             detail::writeModulePinFailureNote();
+        }
     }
 
     // Preferred over calling install()/uninstall() by hand: hold one as a member

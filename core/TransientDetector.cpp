@@ -156,9 +156,18 @@ size_t TransientDetector::process(const float* audioData, int numSamples,
 
                 if (outEvents != nullptr && found < maxEvents)
                 {
+                    // Measure attack peak over a short window from onset detection so
+                    // strength distinguishes quiet vs loud attacks instead of reflecting
+                    // only the threshold crossing amplitude.
+                    const int peakWindow = std::min(numSamples - i,
+                                                    std::max(16, static_cast<int>(sampleRate_ * 0.002)));
+                    float attackPeak = std::max(envelope_, absSample);
+                    for (int k = 1; k < peakWindow; ++k)
+                        attackPeak = std::max(attackPeak, std::fabs(audioData[i + k]));
+
                     TransientEvent ev;
                     ev.timeInSamples      = static_cast<double>(totalSamplesProcessed_ + i);
-                    ev.strength           = std::clamp(envelope_, 0.0f, 1.0f);
+                    ev.strength           = std::clamp(attackPeak, 0.0f, 1.0f);
                     ev.lowEnergy          = bandEnergies_[0];
                     ev.midEnergy          = bandEnergies_[1];
                     ev.highEnergy         = bandEnergies_[2];

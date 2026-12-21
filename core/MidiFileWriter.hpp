@@ -11,12 +11,33 @@
 #include "SongArranger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+  #ifndef NOMINMAX
+    #define NOMINMAX 1
+  #endif
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN 1
+  #endif
+  #include <fcntl.h>
+  #include <io.h>
+  #include <windows.h>
+  #include <aclapi.h>
+  #if defined(_MSC_VER)
+    #pragma comment(lib, "advapi32.lib")
+  #endif
+#else
+  #include <fcntl.h>
+  #include <unistd.h>
+#endif
 
 namespace groovemind
 {
@@ -123,8 +144,12 @@ public:
             track.push_back(m.d2);
         }
 
-        // End of track
-        writeVarLen(0);
+        // End of track at full exported bar timeline end (preserving trailing empty
+        // bars and resting beats without placing EOT before any pending note-off).
+        const uint32_t timelineEndTick = static_cast<uint32_t>(
+            std::llround(std::max(0.0, barStartBeat) * static_cast<double>(kPpq)));
+        const uint32_t eotDelta = (timelineEndTick > lastTick) ? (timelineEndTick - lastTick) : 0u;
+        writeVarLen(eotDelta);
         track.push_back(0xFF);
         track.push_back(0x2F);
         track.push_back(0x00);
@@ -170,6 +195,9 @@ public:
         std::vector<ComposedBar> bars;
         bars.reserve(static_cast<size_t>(total));
 
+        LimbBoundaryState prevBoundary{};
+        bool hasPrevBoundary = false;
+
         for (int b = 0; b < total; ++b)
         {
             const auto dec = arranger.evaluateBar(b);
@@ -191,7 +219,10 @@ public:
             }
 
             ComposedBar bar;
-            composer.composeBar(ctx, styles, drummers, feelEngine, nullptr, bar);
+            composer.composeBar(ctx, styles, drummers, feelEngine, nullptr, bar,
+                                hasPrevBoundary ? &prevBoundary : nullptr);
+            prevBoundary    = LimbSimulator::extractTerminalState(bar, drummers.get(ctx.drummerIndex), ctx.bpm, true);
+            hasPrevBoundary = true;
             bars.push_back(bar);
         }
 
@@ -202,11 +233,144 @@ public:
     {
         if (path.empty() || bytes.empty())
             return false;
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open())
+
+        std::error_code ec;
+        // Never replace directories or other non-regular destinations.
+        if (std::filesystem::is_directory(path, ec))
             return false;
-        ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        return ofs.good();
+
+        // Stage into a uniquely named sibling file created with EXCLUSIVE access,
+        // then replace the destination only after the full write + flush + close
+        // succeed. A failed save never truncates an existing export, and no other
+        // export (or pre-existing sibling) can share or truncate our staging file.
+        static std::atomic<uint64_t> tmpSequence{ 0 };
+        const uint64_t pid = static_cast<uint64_t>(
+        #if defined(_WIN32)
+            ::GetCurrentProcessId()
+        #else
+            ::getpid()
+        #endif
+        );
+
+        std::filesystem::path tmpPath;
+        std::FILE* f = nullptr;
+        for (int attempt = 0; attempt < 8 && f == nullptr; ++attempt)
+        {
+            const uint64_t seq = tmpSequence.fetch_add(1, std::memory_order_relaxed);
+            tmpPath = path;
+            tmpPath += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+
+        #if defined(_WIN32)
+            const HANDLE h = ::CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_BINARY);
+                if (fd >= 0)
+                {
+                    f = ::_fdopen(fd, "wb");
+                    if (f == nullptr)
+                    {
+                        ::_close(fd);
+                        std::error_code rmEc;
+                        std::filesystem::remove(tmpPath, rmEc);
+                    }
+                }
+                else
+                {
+                    ::CloseHandle(h);
+                    std::error_code rmEc;
+                    std::filesystem::remove(tmpPath, rmEc);
+                }
+            }
+        #else
+            const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd >= 0)
+            {
+                f = ::fdopen(fd, "wb");
+                if (f == nullptr)
+                {
+                    ::close(fd);
+                    std::error_code rmEc;
+                    std::filesystem::remove(tmpPath, rmEc);
+                }
+            }
+        #endif
+        }
+        if (f == nullptr)
+            return false;
+
+        const bool wrote   = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        const bool flushed = std::fflush(f) == 0;
+        const bool closed  = std::fclose(f) == 0;
+        if (!wrote || !flushed || !closed)
+        {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
+
+    #if defined(_WIN32)
+        // A rename carries the staging file's directory-inherited permissions, so
+        // when replacing an existing export copy its DACL onto the staging file
+        // first (a stricter destination DACL must not be broadened). Use the
+        // SetNamedSecurityInfo API so the destination's protected/unprotected
+        // inheritance state carries over (an unprotected DACL must keep following
+        // later parent ACL propagation). New exports keep directory inheritance.
+        // Fail without replacing if the DACL cannot be preserved.
+        if (std::filesystem::exists(path, ec))
+        {
+            PACL oldDacl = nullptr;
+            PSECURITY_DESCRIPTOR oldSd = nullptr;
+            const DWORD getErr = ::GetNamedSecurityInfoW(
+                path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, &oldDacl, nullptr, &oldSd);
+            if (getErr != ERROR_SUCCESS || oldSd == nullptr)
+            {
+                if (oldSd != nullptr)
+                    ::LocalFree(oldSd);
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPath, rmEc);
+                return false;
+            }
+
+            SECURITY_DESCRIPTOR_CONTROL sdControl = 0;
+            DWORD sdRevision = 0;
+            ::GetSecurityDescriptorControl(oldSd, &sdControl, &sdRevision);
+            const SECURITY_INFORMATION setInfo = DACL_SECURITY_INFORMATION
+                | ((sdControl & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION
+                                                   : UNPROTECTED_DACL_SECURITY_INFORMATION);
+            const DWORD setErr = ::SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(tmpPath.c_str()), SE_FILE_OBJECT, setInfo,
+                nullptr, nullptr, oldDacl, nullptr);
+            ::LocalFree(oldSd);
+            if (setErr != ERROR_SUCCESS)
+            {
+                std::error_code rmEc;
+                std::filesystem::remove(tmpPath, rmEc);
+                return false;
+            }
+        }
+        // MoveFileExW with MOVEFILE_REPLACE_EXISTING maps to an NTFS rename that
+        // replaces the destination atomically and leaves it intact on failure.
+        if (!::MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
+    #else
+        std::filesystem::rename(tmpPath, path, ec);
+        if (ec)
+        {
+            // POSIX rename atomically replaces an existing file and leaves the
+            // destination untouched on failure; remove only our own staging file.
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
+    #endif
+        return true;
     }
 };
 
