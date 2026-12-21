@@ -174,8 +174,7 @@ protected:
         const auto path = std::filesystem::u8path(filename);
         if (browserAction_ == BrowserAction::LoadSfz)
         {
-            setState("kit_keymap", "auto");
-            setState("sfz_kit_path", filename);
+            requestSfzKit(path, KitKeymap::Count);
             statusMessage_ = "Loading SFZ kit: " + path.filename().u8string();
         }
         else if (browserAction_ == BrowserAction::ExportMidi && !pendingMidiBytes_.empty())
@@ -370,6 +369,12 @@ private:
         openFallbackSfzModal_ = true;
     }
 
+    void requestSfzKit(const std::filesystem::path& sfzPath, KitKeymap keymapOverride)
+    {
+        const std::string request = std::string(keymapOverrideToState(keymapOverride)) + ":" + sfzPath.u8string();
+        setState(kLoadSfzKitRequest, request.c_str());
+    }
+
     void drawFallbackSfzLoadModal()
     {
         if (openFallbackSfzModal_)
@@ -392,8 +397,7 @@ private:
                 }
                 else
                 {
-                    setState("kit_keymap", "auto");
-                    setState("sfz_kit_path", p.u8string().c_str());
+                    requestSfzKit(p, KitKeymap::Count);
                     statusMessage_ = "Loading SFZ kit: " + p.filename().u8string();
                     ImGui::CloseCurrentPopup();
                 }
@@ -520,8 +524,7 @@ private:
                         const bool isCur = (sfz.sfzLoaded && sfz.kitPath == k.sfzPath.u8string());
                         if (ImGui::Selectable(row.c_str(), isCur))
                         {
-                            setState("kit_keymap", k.keymapHint == KitKeymap::SMDrums ? "smdrums" : "gm");
-                            setState("sfz_kit_path", k.sfzPath.u8string().c_str());
+                            requestSfzKit(k.sfzPath, k.keymapHint);
                             statusMessage_ = "Loading SFZ kit: " + k.name;
                         }
                     }
@@ -1619,8 +1622,7 @@ private:
                     ImGui::PushStyleColor(ImGuiCol_Button, active ? IM_COL32(46, 132, 74, 255) : kColBtn);
                     if (ImGui::SmallButton(active ? "Loaded" : "Load"))
                     {
-                        setState("kit_keymap", k.keymapHint == KitKeymap::SMDrums ? "smdrums" : "gm");
-                        setState("sfz_kit_path", k.sfzPath.u8string().c_str());
+                        requestSfzKit(k.sfzPath, k.keymapHint);
                         statusMessage_ = "Loading SFZ kit: " + k.name;
                     }
                     ImGui::PopStyleColor();

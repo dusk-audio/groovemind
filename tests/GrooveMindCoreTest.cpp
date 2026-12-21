@@ -1054,6 +1054,20 @@ void testTempoTrackerSub200msAndPhaseOffset()
         check(est.confidence > 0.1f && std::abs(est.bpm - 180.0) < 5.0,
               "TempoTracker with 180 BPM hint keeps 180 BPM instead of halving to 90");
     }
+
+    // 4. A raw tempo above the range is folded to the octave in range, not clamped to the
+    //    range limit, even when the limit is closer to the hint: 210 ms is 285.7 / 142.9 BPM.
+    {
+        TempoTracker tracker;
+        tracker.prepare(44100.0);
+        tracker.setTempoHint(180.0);
+
+        for (int n = 0; n < 24; ++n)
+            tracker.addTransient(500.0 + static_cast<double>(n) * 44100.0 * 0.210, 0.9f, 0);
+
+        check(std::abs(tracker.getTempoEstimate().bpm - 142.857) < 3.0,
+              "TempoTracker prefers an octave in range over the clamped raw tempo");
+    }
 }
 
 void testSfzAsyncSampleRateResyncAndPersistedPath()
@@ -1085,9 +1099,9 @@ void testSfzAsyncSampleRateResyncAndPersistedPath()
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     check(!sampler.getTelemetry().loadingInProgress, "Async SFZ kit load finishes cleanly");
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     check(sampler.getPersistedKitPath() == sfzPath.u8string(),
           "Persisted kit path matches loaded kit after async completion");
-#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     check(sampler.getTelemetry().sfzLoaded && sampler.getTelemetry().regionCount == 1,
           "Async SFZ load activates dusk-fizz backend rather than falling back to built-in synth");
 #endif
@@ -1750,6 +1764,185 @@ void testPr1PlayabilityAndCompositionFixes()
         check(sawTom4 && !sawSnare4,
               "Newer UserEdit replaces the frozen LiveLoop UserEdit at the same step+limb");
     }
+
+    auto hasHit = [](const ComposedBar& bar, int step, DrumPiece piece, Limb limb) {
+        for (int i = 0; i < bar.count; ++i)
+        {
+            const auto& ev = bar.events[static_cast<size_t>(i)];
+            if (ev.stepIndex == step && ev.piece == piece && ev.limb == limb)
+                return true;
+        }
+        return false;
+    };
+    auto hitEdit = [](int step, Limb limb, DrumPiece piece) {
+        UserLimbEdit ed{};
+        ed.step = static_cast<uint8_t>(step); ed.limb = limb; ed.piece = piece;
+        ed.velocity = 0.9f; ed.addHit = true; ed.active = true;
+        return ed;
+    };
+    auto muteEdit = [](int step, Limb limb) {
+        UserLimbEdit ed{};
+        ed.step = static_cast<uint8_t>(step); ed.limb = limb;
+        ed.muteProcedural = true; ed.active = true;
+        return ed;
+    };
+
+    // 11. A user hit replaces the procedural hit that resolves to its lane, also without
+    //     muteProcedural, and a silenced hit keeps no other playable hit out of the bar.
+    {
+        StyleModel plain{};
+        plain.id = "lane_test"; plain.name = "Lane Test";
+        plain.primaryOstinatoPiece = plain.chorusOstinatoPiece = DrumPiece::HiHatClosed;
+        plain.softSnarePiece = DrumPiece::Snare;
+
+        CompositionContext ctx{};
+        ctx.drummerIndex = 0; // Alex: right-handed, not open-handed
+        ctx.enableAccentLayer = false; ctx.enableFillLayer = false;
+        auto compose = [&](const StyleModel& style, double bpm, std::initializer_list<UserLimbEdit> list) {
+            check(styles.addStyle(style), "Lane test style is added");
+            ctx.styleIndex = styles.count() - 1;
+            ctx.bpm = bpm;
+            UserBarEditSet edits{};
+            for (const auto& ed : list)
+                edits.upsert(ed);
+            ComposedBar bar{};
+            composer.composeBar(ctx, styles, drummers, feel, &edits, bar);
+            return bar;
+        };
+
+        // Backbeat (LH snare + RH hat) on step 4 and a lone hat on step 10.
+        StyleModel beat = plain;
+        beat.snareWeights[4] = beat.ostinatoWeights[4] = beat.ostinatoWeights[10] = 1.0f;
+        const auto replaced = compose(beat, 120.0, { hitEdit(4, Limb::LeftHand, DrumPiece::TomHigh),
+                                                     hitEdit(10, Limb::RightHand, DrumPiece::Crash2) });
+        check(replaced.count == 3
+              && hasHit(replaced, 4, DrumPiece::TomHigh, Limb::LeftHand)
+              && hasHit(replaced, 4, DrumPiece::HiHatClosed, Limb::RightHand)
+              && hasHit(replaced, 10, DrumPiece::Crash2, Limb::RightHand),
+              "User hit replaces the procedural hit on its lane instead of pushing it to the other hand");
+
+        // The snare on step 4 follows one on step 3, so it resolves to the right hand.
+        StyleModel doubles = plain;
+        doubles.snareWeights[3] = doubles.snareWeights[4] = 1.0f;
+        check(hasHit(compose(doubles, 120.0, {}), 4, DrumPiece::Snare, Limb::RightHand),
+              "Second snare of a fast double resolves to the right hand");
+        const auto movedHit = compose(doubles, 120.0, { hitEdit(4, Limb::RightHand, DrumPiece::TomMid) });
+        check(movedHit.count == 2
+              && hasHit(movedHit, 3, DrumPiece::Snare, Limb::LeftHand)
+              && hasHit(movedHit, 4, DrumPiece::TomMid, Limb::RightHand),
+              "User hit replaces a procedural hit by the hand it resolved to, not its provisional one");
+
+        // At 155 BPM Alex cannot play kicks on adjacent 16ths, so step 0 wins over step 1.
+        StyleModel kicks = plain;
+        kicks.kickWeights[0] = kicks.kickWeights[1] = 1.0f;
+        check(!hasHit(compose(kicks, 155.0, {}), 1, DrumPiece::Kick, Limb::RightFoot),
+              "Second of two unplayably close kicks is dropped");
+        const auto mutedKick = compose(kicks, 155.0, { muteEdit(0, Limb::RightFoot) });
+        check(mutedKick.count == 1 && hasHit(mutedKick, 1, DrumPiece::Kick, Limb::RightFoot),
+              "Muted kick does not reserve the foot against the next kick");
+
+        StyleModel hats = plain;
+        hats.primaryOstinatoPiece = hats.chorusOstinatoPiece = DrumPiece::HiHatOpen;
+        hats.ostinatoWeights[0] = hats.footHatWeights[0] = 1.0f;
+        const auto mutedHat = compose(hats, 120.0, { muteEdit(0, Limb::RightHand) });
+        check(mutedHat.count == 1 && hasHit(mutedHat, 0, DrumPiece::HiHatPedal, Limb::LeftFoot),
+              "Muted open hi-hat does not choke the pedal hi-hat on the same step");
+    }
+
+    // 12. Muting any single hit removes exactly that hit: all others keep their step and
+    //     limb, and whatever may now be added is playable.
+    {
+        bool exact = true, playable = true;
+        CompositionContext ctx{};
+        ctx.complexity = 0.85f; ctx.energy = 0.8f; ctx.accentAmount = 1.0f; ctx.bpm = 140.0;
+        for (int variant = 0; variant < 12 * drummers.count() * 2; ++variant)
+        {
+            ctx.styleIndex   = variant % 12;
+            ctx.drummerIndex = (variant / 12) % drummers.count();
+            ctx.fillActive   = variant >= 12 * drummers.count();
+            ctx.barIndex     = variant;
+            ComposedBar base{};
+            composer.composeBar(ctx, styles, drummers, feel, nullptr, base);
+            for (int m = 0; m < base.count; ++m)
+            {
+                const auto target = base.events[static_cast<size_t>(m)];
+                UserBarEditSet edits{};
+                edits.upsert(muteEdit(target.stepIndex, target.limb));
+                ComposedBar bar{};
+                composer.composeBar(ctx, styles, drummers, feel, &edits, bar);
+                for (int i = 0; i < base.count; ++i)
+                {
+                    const auto& ev = base.events[static_cast<size_t>(i)];
+                    exact = exact && hasHit(bar, ev.stepIndex, ev.piece, ev.limb) == (i != m);
+                }
+                playable = playable && LimbSimulator::verifyPlayable(bar, drummers.get(ctx.drummerIndex), ctx.bpm);
+            }
+        }
+        check(exact, "Muting one procedural hit leaves every other hit on its step and limb");
+        check(playable, "Bars with a muted hit stay playable");
+    }
+
+    // 13. Edits on a frozen LiveLoop act on the hands its hits were captured with.
+    {
+        ComposedBar frozen{};
+        auto addHit = [&](DrumPiece piece, Limb limb, EventLayer layer) {
+            DrumEvent ev{};
+            ev.piece = piece; ev.limb = limb; ev.layer = layer;
+            frozen.add(ev);
+        };
+        // The crash took the right hand, so the hi-hat was captured on the left.
+        addHit(DrumPiece::Crash2, Limb::RightHand, EventLayer::Accent);
+        addHit(DrumPiece::HiHatClosed, Limb::LeftHand, EventLayer::Groove);
+        addHit(DrumPiece::TomMid, Limb::RightHand, EventLayer::UserEdit);
+        UserBarEditSet edits{};
+        edits.upsert(hitEdit(0, Limb::RightHand, DrumPiece::TomMid));
+        ComposedBar solved{};
+        LimbSimulator{}.solve(frozen, drummers.get(0), 120.0, solved, nullptr, &edits, true);
+        check(solved.count == 2
+              && hasHit(solved, 0, DrumPiece::TomMid, Limb::RightHand)
+              && hasHit(solved, 0, DrumPiece::HiHatClosed, Limb::LeftHand),
+              "Solving a frozen bar again keeps the hands its hits were captured with");
+
+        DrummerEngine eng;
+        eng.prepare(48000.0, 512);
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer midiOut;
+        EngineCommand cap{}; cap.kind = EngineCommandKind::CaptureLiveLoop;
+        eng.postCommand(cap);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
+        const auto loop = eng.getDisplayBarSnapshot();
+        int target = -1;
+        for (int i = 0; i < loop.count && target < 0; ++i)
+        {
+            const auto& ev = loop.events[static_cast<size_t>(i)];
+            if (ev.limb == Limb::LeftHand && pieceToFamily(ev.piece) == DrumFamily::Snare
+                && hasHit(loop, ev.stepIndex, DrumPiece::HiHatClosed, Limb::RightHand))
+                target = i;
+        }
+        check(target >= 0, "Captured LiveLoop holds a backbeat with snare and hi-hat");
+        if (target >= 0)
+        {
+            const auto snare = loop.events[static_cast<size_t>(target)];
+            EngineCommand ed{}; ed.kind = EngineCommandKind::UpsertLimbEdit;
+            ed.limbEdit = hitEdit(snare.stepIndex, Limb::LeftHand, DrumPiece::TomHigh);
+            eng.postCommand(ed);
+            eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
+            const auto edited = eng.getDisplayBarSnapshot();
+            check(hasHit(edited, snare.stepIndex, DrumPiece::TomHigh, Limb::LeftHand)
+                  && hasHit(edited, snare.stepIndex, DrumPiece::HiHatClosed, Limb::RightHand)
+                  && !hasHit(edited, snare.stepIndex, snare.piece, Limb::LeftHand)
+                  && !hasHit(edited, snare.stepIndex, snare.piece, Limb::RightHand),
+                  "User hit replaces the frozen LiveLoop hit on its lane");
+        }
+    }
 }
 
 void testPr1SfzSecurityRoutingAndKeymapFixes()
@@ -1870,6 +2063,222 @@ void testPr1SfzSecurityRoutingAndKeymapFixes()
 #endif
 
     std::filesystem::remove_all(tmpDir, ec);
+}
+
+void testSfzKitSwitchingAndProjectRestore()
+{
+    // 1. Without an SFZ kit, a restored keymap override applies at once, and a project keeps
+    //    naming its own kit when that cannot be loaded.
+    const auto missingSfz = std::filesystem::temp_directory_path() / "groovemind_test_offline_drive" / "kit.sfz";
+    auto waitForLoad = [](const SfzDrumSampler& sampler) {
+        for (int i = 0; i < 2000 && sampler.getTelemetry().loadingInProgress; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        check(!sampler.getTelemetry().loadingInProgress, "Async kit load comes to an end");
+    };
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, 256);
+        sampler.restoreKeymapOverride(KitKeymap::SMDrums);
+        check(sampler.keymap() == KitKeymap::SMDrums && sampler.getPersistedKeymapOverride() == KitKeymap::SMDrums,
+              "Built-in kit adopts a restored keymap override at once");
+        sampler.restoreKitPath(missingSfz);
+        check(sampler.getPersistedKitPath() == missingSfz.u8string(), "Restored kit is persisted while it loads");
+        waitForLoad(sampler);
+        check(sampler.getPersistedKitPath() == missingSfz.u8string()
+              && sampler.getPersistedKeymapOverride() == KitKeymap::SMDrums
+              && !sampler.getTelemetry().lastError.empty(),
+              "Project keeps naming its own kit and keymap when the kit is unavailable");
+        sampler.restoreKeymapOverride(KitKeymap::GM);
+        check(sampler.keymap() == KitKeymap::GM,
+              "Keymap of the built-in kit can be changed while the project's kit is unavailable");
+        waitForLoad(sampler);
+        sampler.unloadSfzKit();
+        check(sampler.getPersistedKitPath().empty() && sampler.getPersistedKeymapOverride() == KitKeymap::GM,
+              "Switching to the built-in kit keeps the keymap override");
+        check(sampler.getTelemetry().lastError.empty(), "Switching to the built-in kit clears the load error");
+    }
+
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_kit_switch";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    check(writeTestWav(tmpDir / "hit.wav", 440.0f, 0.10f), "Write kit switch test sample");
+    auto writeSfz = [&](const char* name, const char* text) {
+        std::ofstream ofs(tmpDir / name);
+        ofs << text;
+        return tmpDir / name;
+    };
+    // The left crash is note 49 on a GM kit and 56 on an SM Drums kit.
+    const auto gmSfz    = writeSfz("gm.sfz", "<global> loop_mode=one_shot\n<region> key=49 sample=hit.wav\n");
+    const auto smSfz    = writeSfz("sm.sfz", "<global> loop_mode=one_shot\n<region> key=56 sample=hit.wav\n");
+    const auto emptySfz = writeSfz("empty.sfz", "// no regions\n");
+
+    constexpr int kFrames = 256;
+    std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+    float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+    for (int b = 0; b < kNumMixerBuses; ++b)
+    {
+        oL[static_cast<size_t>(b)].assign(kFrames, 0.0f);
+        oR[static_cast<size_t>(b)].assign(kFrames, 0.0f);
+        pL[b] = oL[static_cast<size_t>(b)].data();
+        pR[b] = oR[static_cast<size_t>(b)].data();
+    }
+    auto renderCrashPeak = [&](SfzDrumSampler& sampler) {
+        sampler.renderBlock(pL, pR, kFrames);
+        float peak = 0.0f;
+        for (int n = 0; n < kFrames; ++n)
+            peak = std::max(peak, std::abs(pL[BUS_OVERHEADS][n]));
+        return peak;
+    };
+
+    // 2. A rejected switch leaves the playing kit, its keymap and the project state alone.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        check(sampler.loadSfzFileSync(gmSfz, KitKeymap::GM), "GM kit loads");
+        auto stillOnGmKit = [&]() {
+            const auto t = sampler.getTelemetry();
+            return t.sfzLoaded && t.kitPath == gmSfz.u8string() && sampler.keymap() == KitKeymap::GM;
+        };
+        auto persistsGmKit = [&]() {
+            return sampler.getPersistedKitPath() == gmSfz.u8string()
+                && sampler.getPersistedKeymapOverride() == KitKeymap::GM;
+        };
+        sampler.loadSfzFileAsync(emptySfz, KitKeymap::SMDrums);
+        check(stillOnGmKit(), "Requesting a kit does not touch the playing kit's keymap");
+        waitForLoad(sampler);
+        check(stillOnGmKit() && persistsGmKit() && !sampler.getTelemetry().lastError.empty(),
+              "Rejected kit switch falls back to the active kit and its keymap override");
+
+        // The same holds when the keymap is changed while the switch is still loading.
+        sampler.loadSfzFileAsync(emptySfz, KitKeymap::GM);
+        sampler.restoreKeymapOverride(KitKeymap::SMDrums);
+        waitForLoad(sampler);
+        check(stillOnGmKit() && sampler.getPersistedKitPath() == gmSfz.u8string(),
+              "Keymap change during a rejected kit switch does not persist the rejected kit");
+
+        // A restore that cannot be loaded cancels the request before it: whatever kit plays
+        // once the restore is accepted stays, whether or not a later switch fails as well.
+        sampler.loadSfzFileAsync(smSfz, KitKeymap::SMDrums);
+        sampler.restoreKitPath(missingSfz);
+        const auto playing = sampler.getTelemetry().kitPath;
+        waitForLoad(sampler);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        check(sampler.getTelemetry().kitPath == playing && sampler.getPersistedKitPath() == missingSfz.u8string(),
+              "Unavailable project kit supersedes the older pending load and stays named");
+        sampler.restoreKitPath(missingSfz);
+        sampler.loadSfzFileAsync(emptySfz);
+        waitForLoad(sampler);
+        check(sampler.getPersistedKitPath() == missingSfz.u8string(),
+              "Rejected switch does not make a project forget its unavailable kit");
+
+        // A sync load takes over from an async one and must end its loading state, too.
+        sampler.loadSfzFileAsync(smSfz, KitKeymap::SMDrums);
+        check(sampler.loadSfzFileSync(gmSfz, KitKeymap::GM), "GM kit loads over a pending request");
+        check(stillOnGmKit() && persistsGmKit() && !sampler.getTelemetry().loadingInProgress,
+              "Superseded async load leaves no loading state behind");
+    }
+
+    // 3. Reloading the active kit for a new keymap keeps the old one until it succeeds.
+    {
+        const auto goneSfz = writeSfz("gone.sfz", "<region> key=49 sample=hit.wav\n");
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        check(sampler.loadSfzFileSync(goneSfz, KitKeymap::GM), "Kit loads before its file goes away");
+        sampler.restoreKeymapOverride(KitKeymap::SMDrums);
+        waitForLoad(sampler);
+        check(sampler.keymap() == KitKeymap::SMDrums, "Reloaded kit adopts the new keymap override");
+        std::filesystem::remove(goneSfz, ec);
+        sampler.restoreKeymapOverride(KitKeymap::GM);
+        check(sampler.keymap() == KitKeymap::SMDrums, "Keymap stays in force while the kit reloads");
+        waitForLoad(sampler);
+        check(sampler.keymap() == KitKeymap::SMDrums && sampler.getTelemetry().sfzLoaded,
+              "Keymap stays in force when the kit cannot be reloaded");
+    }
+
+    // 4. Loading state belongs to the newest request, whenever an older one completes.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        bool consistent = true;
+        for (int i = 0; i < 150; ++i)
+        {
+            const auto& kit = (i & 1) ? gmSfz : smSfz;
+            sampler.loadSfzFileAsync(kit, (i & 1) ? KitKeymap::GM : KitKeymap::SMDrums);
+            const auto t = sampler.getTelemetry();
+            consistent = consistent && (t.loadingInProgress || t.kitPath == kit.u8string())
+                                    && sampler.getPersistedKitPath() == kit.u8string();
+            std::this_thread::sleep_for(std::chrono::microseconds((i * 37) % 900));
+        }
+        waitForLoad(sampler);
+        check(consistent && sampler.getTelemetry().kitPath == gmSfz.u8string(),
+              "Completion of an older load never clears the loading state of a newer request");
+
+        // Going back to the built-in kit cancels a load under way for good.
+        bool staysBuiltIn = true;
+        for (int i = 0; i < 10; ++i)
+        {
+            sampler.loadSfzFileAsync(gmSfz, KitKeymap::GM);
+            std::this_thread::sleep_for(std::chrono::microseconds(i * 90));
+            sampler.restoreKitPath({});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20)); // the older load ends meanwhile
+            const auto t = sampler.getTelemetry();
+            staysBuiltIn = staysBuiltIn && !t.sfzLoaded && !t.loadingInProgress && t.kitPath.empty()
+                                        && sampler.getPersistedKitPath().empty();
+        }
+        check(staysBuiltIn, "Older load completing after an empty path was restored changes nothing");
+    }
+
+    // 5. Hits triggered before a swap are played by the kit that takes over, with its keymap.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        auto survives = [&](const auto& swapKit) {
+            sampler.reset();
+            sampler.triggerHit(DrumPiece::Crash1, 0.9f, Limb::LeftHand, 0);
+            swapKit();
+            return renderCrashPeak(sampler) > 0.01f;
+        };
+        check(survives([&] { sampler.loadSfzFileSync(gmSfz, KitKeymap::GM); }),
+              "Hit survives a swap from the built-in kit to an SFZ kit");
+        check(survives([&] { sampler.loadSfzFileSync(smSfz, KitKeymap::SMDrums); }),
+              "Hit survives a swap between SFZ kits with different keymaps");
+        check(survives([&] { sampler.restoreKitPath({}); }) && !sampler.getTelemetry().sfzLoaded,
+              "Hit survives a swap from an SFZ kit to the built-in kit, which an empty path restores");
+    }
+
+    // 6. Swapping kits while audio runs costs no block and no hit.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        std::atomic<bool> swapping{ true };
+        std::thread swapper([&]() {
+            for (int i = 0; i < 90; ++i)
+            {
+                if (i % 3 == 0)      sampler.loadSfzFileSync(gmSfz, KitKeymap::GM);
+                else if (i % 3 == 1) sampler.loadSfzFileSync(smSfz, KitKeymap::SMDrums);
+                else                 sampler.unloadSfzKit();
+            }
+            swapping.store(false);
+        });
+        int blocks = 0, silent = 0;
+        while (swapping.load() || blocks < 100)
+        {
+            sampler.reset(); // nothing that still rings may cover up a lost hit
+            sampler.triggerHit(DrumPiece::Crash1, 0.9f, Limb::LeftHand, 0);
+            // Leave the hit waiting for a moment, so that most swaps find one in the queue.
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            if (renderCrashPeak(sampler) < 0.01f)
+                ++silent;
+            ++blocks;
+        }
+        swapper.join();
+        check(silent == 0, "Every hit sounds in its own block while kits are being swapped");
+    }
+
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
 }
 
 void testPr1MidiExportAndWorkstationStatePersistence()
@@ -2091,6 +2500,53 @@ void testPr1MidiExportAndWorkstationStatePersistence()
               "Commands queued before a workstation restore are discarded");
     }
 
+    // 3b. MIDI exports taken right after a restore hold the restored project, not the
+    //     LiveLoop and arrangement the audio thread has yet to let go of.
+    {
+        std::array<std::vector<float>, kNumMixerBuses> oL, oR;
+        float* pL[kNumMixerBuses]; float* pR[kNumMixerBuses];
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            oL[static_cast<size_t>(b)].assign(512, 0.0f);
+            oR[static_cast<size_t>(b)].assign(512, 0.0f);
+            pL[b] = oL[static_cast<size_t>(b)].data();
+            pR[b] = oR[static_cast<size_t>(b)].data();
+        }
+        MidiEventBuffer m;
+        auto setUp = [&](DrummerEngine& eng, DrumPiece piece, int partBars) {
+            eng.prepare(48000.0, 512);
+            eng.setParameter(PARAM_LIVELOOP_ENABLED, 1.0f);
+            EngineCommand ed{};   ed.kind   = EngineCommandKind::UpsertLimbEdit;
+            ed.limbEdit.step = 6; ed.limbEdit.limb = Limb::LeftHand; ed.limbEdit.piece = piece;
+            ed.limbEdit.velocity = 0.9f; ed.limbEdit.addHit = true; ed.limbEdit.active = true;
+            EngineCommand cap{};  cap.kind  = EngineCommandKind::CaptureLiveLoop;
+            EngineCommand part{}; part.kind = EngineCommandKind::AddArrangerPart;
+            part.songPart.bars = partBars;
+            eng.postCommand(ed); eng.postCommand(cap); eng.postCommand(part);
+            eng.processBlock(nullptr, nullptr, pL, pR, 512, m, false, 120.0, 0.0);
+        };
+        DrummerEngine saved, eng;
+        setUp(saved, DrumPiece::TomFloor, 6);
+        setUp(eng, DrumPiece::AuxPerc, 3);
+        const auto oldLoop = eng.exportLiveLoopMidi();
+        const auto oldArrangement = eng.exportArrangementMidi();
+        check(!oldLoop.empty() && !oldArrangement.empty(), "Engine has a previous LiveLoop and arrangement to export");
+
+        check(eng.applyWorkstationStateJson(saved.serializeWorkstationStateJson()), "Second project restores");
+        const auto savedLoop = saved.exportLiveLoopMidi();
+        const auto savedArrangement = saved.exportArrangementMidi();
+        check(!savedLoop.empty() && savedLoop != oldLoop
+              && !savedArrangement.empty() && savedArrangement != oldArrangement,
+              "Restored project exports differently from the previous one");
+        check(eng.exportLiveLoopMidi() == savedLoop,
+              "LiveLoop export right after a restore holds the restored project");
+        check(eng.exportArrangementMidi() == savedArrangement,
+              "Arrangement export right after a restore holds the restored project");
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, m, false, 120.0, 0.0); // adopts the restore
+        check(eng.exportLiveLoopMidi() == savedLoop && eng.exportArrangementMidi() == savedArrangement,
+              "Exports stay the same once the audio thread has adopted the restore");
+    }
+
     // 4. (#31) MiniJson narrowing range checks reject out-of-range doubles cleanly.
     {
         JsonValue v;
@@ -2182,6 +2638,40 @@ void testPr1AnalyzerMixerAndExtractorFixes()
         check(nQ >= 1 && nL >= 1 && evL[0].strength > evQ[0].strength + 0.35f,
               "TransientDetector attack strength differentiates quiet (0.4) vs loud (0.95) attacks");
     }
+
+    // 5. The attack peak is measured across calls: an attack that starts at 0.4 and rises to
+    //    0.95 within the peak window reports the same event however the audio is cut up.
+    {
+        std::vector<float> audio(2048, 0.0f);
+        std::fill(audio.begin() + 48, audio.begin() + 64, 0.40f);
+        std::fill(audio.begin() + 64, audio.end(), 0.95f);
+        auto detect = [&](int chunk) {
+            TransientDetector det;
+            det.prepare(44100.0, 2048);
+            std::vector<TransientEvent> found;
+            for (int pos = 0; pos < 2048; pos += chunk)
+            {
+                TransientEvent ev[8];
+                const size_t n = det.processStereo(audio.data() + pos, audio.data() + pos,
+                                                   std::min(chunk, 2048 - pos), ev, 8);
+                found.insert(found.end(), ev, ev + n);
+            }
+            return found;
+        };
+        const auto whole = detect(2048);
+        check(whole.size() == 1 && whole[0].strength > 0.94f
+              && whole[0].timeInSamples >= 48.0 && whole[0].timeInSamples < 64.0,
+              "TransientDetector reports the attack peak at the onset time");
+        for (const int chunk : { 512, 64, 50, 17, 1 })
+        {
+            const auto cut = detect(chunk);
+            check(cut.size() == 1 && whole.size() == 1
+                  && cut[0].timeInSamples == whole[0].timeInSamples
+                  && cut[0].strength == whole[0].strength
+                  && cut[0].instrumentCategory == whole[0].instrumentCategory,
+                  "TransientDetector event does not depend on block boundaries");
+        }
+    }
 }
 
 } // namespace
@@ -2211,12 +2701,13 @@ int main()
 #endif
     testPr1PlayabilityAndCompositionFixes();
     testPr1SfzSecurityRoutingAndKeymapFixes();
+    testSfzKitSwitchingAndProjectRestore();
     testPr1MidiExportAndWorkstationStatePersistence();
     testPr1AnalyzerMixerAndExtractorFixes();
 
     if (gFailures == 0)
     {
-        std::cout << "GrooveMindCoreTest (v0.2.0): ALL 22 TEST SUITES PASSED\n";
+        std::cout << "GrooveMindCoreTest (v0.2.0): ALL 23 TEST SUITES PASSED\n";
         return 0;
     }
     std::cerr << "GrooveMindCoreTest: " << gFailures << " FAILURE(S)\n";

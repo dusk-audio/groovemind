@@ -671,36 +671,11 @@ ComposedBar DrummerEngine::applyUserEditsToLiveLoopBar(const ComposedBar& baseBa
     }
 
     // Run biomechanical 4-limb solver so LiveLoop user edits obey the exact same
-    // stroke-rate, reach, hi-hat exclusivity, and cross-bar limits as live composition.
+    // stroke-rate, reach, hi-hat exclusivity, lane mute/replacement, and cross-bar limits
+    // as live composition. The frozen hits already have their hands: edits are matched
+    // against those, exactly as the editor shows them.
     ComposedBar solved{};
-    liveLoopLimbSim_.solve(candidates, drummer, safeBpm, solved, prevBoundary);
-
-    // Apply post-solve muteProcedural strictly against resolved limbs.
-    int outIdx = 0;
-    for (int j = 0; j < solved.count; ++j)
-    {
-        const auto& ev = solved.events[static_cast<size_t>(j)];
-        bool suppressed = false;
-        if (ev.layer != EventLayer::UserEdit)
-        {
-            for (int i = 0; i < edits.count; ++i)
-            {
-                const auto& ed = edits.edits[static_cast<size_t>(i)];
-                if (ed.active && ed.muteProcedural && ev.stepIndex == ed.step && ev.limb == ed.limb)
-                {
-                    suppressed = true;
-                    break;
-                }
-            }
-        }
-        if (!suppressed)
-        {
-            if (outIdx != j)
-                solved.events[static_cast<size_t>(outIdx)] = ev;
-            ++outIdx;
-        }
-    }
-    solved.count = outIdx;
+    liveLoopLimbSim_.solve(candidates, drummer, safeBpm, solved, prevBoundary, &edits, true);
 
     LimbSimulator::enforcePerformedPlayability(solved, drummer, safeBpm, prevBoundary);
     return solved;
@@ -814,9 +789,17 @@ void DrummerEngine::publishLiveLoopSnapshot() noexcept
     publishedLiveLoop_.publish(liveLoop_);
 }
 
-LiveLoopBuffer DrummerEngine::getLiveLoopSnapshot() const noexcept
+DrummerEngine::RestoredRtState DrummerEngine::readRtState() const noexcept
 {
-    return publishedLiveLoop_.snapshot();
+    std::lock_guard<std::mutex> lock(stateRestoreMutex_);
+    if (pendingRtStateGen_.load(std::memory_order_acquire) != appliedRtStateGen_.load(std::memory_order_acquire))
+        return cachedRestoredRtState_;
+
+    RestoredRtState state{};
+    state.arranger  = publishedArranger_.snapshot();
+    state.userEdits = publishedEdits_.snapshot();
+    state.liveLoop  = publishedLiveLoop_.snapshot();
+    return state;
 }
 
 ComposedBar DrummerEngine::getDisplayBarSnapshot() const noexcept
@@ -826,12 +809,12 @@ ComposedBar DrummerEngine::getDisplayBarSnapshot() const noexcept
 
 SongArranger DrummerEngine::getArrangerSnapshot() const noexcept
 {
-    return publishedArranger_.snapshot();
+    return readRtState().arranger;
 }
 
 UserBarEditSet DrummerEngine::getUserEditsSnapshot() const noexcept
 {
-    return publishedEdits_.snapshot();
+    return readRtState().userEdits;
 }
 
 void DrummerEngine::processBlock(const float* audioInL,
@@ -1106,11 +1089,12 @@ std::vector<uint8_t> DrummerEngine::exportCurrentBarMidi() const
 
 std::vector<uint8_t> DrummerEngine::exportLiveLoopMidi() const
 {
-    const auto ll = getLiveLoopSnapshot();
+    const auto state  = readRtState();
+    const auto& ll    = state.liveLoop;
+    const auto& edits = state.userEdits;
     if (!ll.isActive() || ll.capturedBars() <= 0)
         return {}; // No captured/active LiveLoop: decline rather than export a different performance.
 
-    const auto edits = getUserEditsSnapshot();
     std::vector<ComposedBar> bars;
     const double bpm = telBpm_.load(std::memory_order_relaxed);
     const int n = std::clamp(std::min(ll.lengthBars(), ll.capturedBars()), 1, LiveLoopBuffer::kMaxBars);
@@ -1212,28 +1196,12 @@ bool readStrictDouble(const JsonValue& obj, std::string_view key, double minV, d
 
 std::string DrummerEngine::serializeWorkstationStateJson() const
 {
-    SongArranger   arr{};
-    UserBarEditSet edits{};
-    LiveLoopBuffer ll{};
-
-    // If a non-RT restore has not yet been consumed by processBlock(), serialize
-    // from the cached validated restore so immediate getState() after setState()
-    // is byte-for-byte deterministic without waiting for an audio block.
-    {
-        std::lock_guard<std::mutex> lock(stateRestoreMutex_);
-        if (pendingRtStateGen_.load(std::memory_order_acquire) != appliedRtStateGen_.load(std::memory_order_acquire))
-        {
-            arr   = cachedRestoredRtState_.arranger;
-            edits = cachedRestoredRtState_.userEdits;
-            ll    = cachedRestoredRtState_.liveLoop;
-        }
-        else
-        {
-            arr   = getArrangerSnapshot();
-            edits = getUserEditsSnapshot();
-            ll    = getLiveLoopSnapshot();
-        }
-    }
+    // Includes a restore not yet consumed by processBlock(), so immediate getState() after
+    // setState() is byte-for-byte deterministic without waiting for an audio block.
+    const auto state  = readRtState();
+    const auto& arr   = state.arranger;
+    const auto& edits = state.userEdits;
+    const auto& ll    = state.liveLoop;
 
     std::ostringstream oss;
     oss.imbue(std::locale::classic());

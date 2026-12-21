@@ -54,12 +54,20 @@ public:
     // `outBar` using `drummer`'s physiology at tempo `bpm`.
     // Enforces layer priority (UserEdit > Fill > Accent > Groove) across full
     // stroke-rate & reach conflict intervals, plus optional `prevBarBoundary`.
+    // Procedural hits are silenced by the limb they RESOLVE to, never by their provisional
+    // hand: an accepted UserEdit hit replaces the one on its own step + limb, and
+    // `userEdits` entries with `muteProcedural` remove the one on theirs. Silenced hits do
+    // not appear in `outBar` and do not keep any other playable candidate out.
+    // Set `candidatesSolved` when `candidates` is an already solved bar with user hits added
+    // on top: its hits then keep the hands they were given unless a user hit is in the way.
     // Fully real-time safe (no heap allocation, bounded fixed arrays).
     LimbSimulationStats solve(const ComposedBar& candidates,
                               const DrummerModel& drummer,
                               double bpm,
                               ComposedBar& outBar,
-                              const LimbBoundaryState* prevBarBoundary = nullptr) const noexcept;
+                              const LimbBoundaryState* prevBarBoundary = nullptr,
+                              const UserBarEditSet* userEdits = nullptr,
+                              bool candidatesSolved = false) const noexcept;
 
     // Extract terminal limb state at the end of `bar` for carrying into the next bar
     // or checking LiveLoop wrap-around constraints.

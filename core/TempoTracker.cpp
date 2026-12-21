@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace groovemind
@@ -226,8 +227,10 @@ double TempoTracker::correctOctaveError(double rawBpm) const noexcept
         // Choose the octave (power-of-two multiple) nearest the host tempo hint.
         // The generic 80-160 BPM preference below must not run when a hint exists:
         // it would halve a legitimate 180 BPM estimate to 90 BPM.
+        // The clamped raw tempo is no octave of what was heard, so it is only the fallback
+        // for when no octave lies in range and never competes with one that does.
         double best = std::clamp(rawBpm, minBpm_, maxBpm_);
-        double bestDist = std::abs(best - tempoHint_);
+        double bestDist = std::numeric_limits<double>::infinity();
         for (int oct = -4; oct <= 4; ++oct)
         {
             const double cand = rawBpm * std::pow(2.0, oct);

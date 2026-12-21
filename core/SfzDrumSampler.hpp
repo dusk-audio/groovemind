@@ -79,7 +79,9 @@ public:
     void reset() noexcept;
 
     // Load an SFZ kit synchronously (useful for tests/CLI) or asynchronously on a
-    // background worker thread (glitch-free live swapping from UI).
+    // background worker thread (glitch-free live swapping from UI). Either replaces an
+    // async load that is still under way. The playing kit and its keymap stay as they are
+    // until the new kit is ready to take over, and for good if it fails to load.
     bool loadSfzFileSync(const std::filesystem::path& sfzPath,
                          KitKeymap keymapOverride = KitKeymap::Count,
                          std::string* errorOut = nullptr);
@@ -87,12 +89,19 @@ public:
                           KitKeymap keymapOverride = KitKeymap::Count);
     void unloadSfzKit();
 
+    // Restore a project's kit path (empty = built-in kit) and keymap override (Count =
+    // auto-detect), in any order. The kit is loaded like above, except that a project goes
+    // on naming its own kit when that cannot be loaded (its drive may be offline), where a
+    // switch that failed leaves the kit named before it. The built-in kit adopts an
+    // override at once.
+    void restoreKitPath(const std::filesystem::path& sfzPath);
+    void restoreKeymapOverride(KitKeymap keymapOverride);
+
     // Parameters (lock-free, RT-safe).
     void  setDynamicScalingAmount(float amount) noexcept { dynamicScalingAmt_.store(std::clamp(amount, 0.0f, 1.0f), std::memory_order_relaxed); }
     float dynamicScalingAmount() const noexcept          { return dynamicScalingAmt_.load(std::memory_order_relaxed); }
     void  setAccumulationAmount(float amount) noexcept   { accumulationAmt_.store(std::clamp(amount, 0.0f, 1.0f), std::memory_order_relaxed); }
     float accumulationAmount() const noexcept            { return accumulationAmt_.load(std::memory_order_relaxed); }
-    void  setKeymap(KitKeymap km) noexcept               { activeKeymap_.store(static_cast<int>(km), std::memory_order_relaxed); }
     KitKeymap keymap() const noexcept                    { return static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed)); }
     void  setSynthKitTone(int kitStyleIndex) noexcept    { synthKitStyle_.store(std::clamp(kitStyleIndex, 0, 3), std::memory_order_relaxed); }
 
@@ -113,9 +122,11 @@ public:
 
     // Non-RT telemetry snapshot for UI and tests.
     SfzSamplerTelemetry getTelemetry() const;
-    // Persisted kit path (reflects an accepted async load immediately so project
-    // state saves mid-load serialize the intended kit).
+    // What project state stores: the kit being loaded, so that a save during a load names
+    // the intended kit, else the kit that the last load settled on (see restoreKitPath).
+    // The path is UTF-8 and empty for the built-in kit.
     std::string getPersistedKitPath() const;
+    KitKeymap   getPersistedKeymapOverride() const;
 
     // Exposed static helper for unit testing SFZ multi-out preprocessing.
     static SfzPreprocessResult preprocessDrumSfz(const std::filesystem::path& sfzPath,
@@ -165,12 +176,14 @@ private:
         uint32_t  noiseState   = 0x12345678u;
     };
 
-    struct QueuedSfizzEvent
+    // A hit waiting for the next renderBlock(). It names the piece rather than a MIDI note,
+    // so whichever kit renders that block plays it with its own keymap.
+    struct QueuedHit
     {
-        int   delay    = 0;
-        int   midiNote = 36;
-        float hdVel    = 0.75f;
-        bool  isOff    = false;
+        int             delay    = 0;
+        DrumPiece       piece    = DrumPiece::Kick;
+        float           velocity = 0.75f;
+        DynamicDecision dyn{};
     };
 
     struct ScheduledAccumEvent
@@ -181,12 +194,24 @@ private:
         float     compGain = 1.0f;
     };
 
+    // An SFZ kit as project state names it.
+    struct KitReference
+    {
+        std::string path;                              // UTF-8, empty = built-in kit
+        KitKeymap   keymapOverride = KitKeymap::Count; // Count = auto-detect
+    };
+
     bool loadSfzFileInternal(const std::filesystem::path& sfzPath,
                              KitKeymap keymapOverride,
                              uint64_t expectedGen,
                              bool enforceGen,
                              std::string* errorOut);
     void workerLoop();
+    // The *Locked functions need kitStateMutex_ held.
+    const KitReference& persistedKitLocked() const noexcept { return loadingInProgress_ ? requestedKit_ : settledKit_; }
+    void dropRequestLocked() noexcept;
+    uint64_t supersedeLoadsLocked() noexcept;
+    void requestKitLocked(KitReference kit, bool isProjectRestore);
     DynamicDecision computeDynamicLayer(DrumPiece piece, float velocity, Limb limb, int delaySamples) noexcept;
     void triggerSynthVoice(DrumPiece piece, const DynamicDecision& dyn, float intendedVel, int delaySamples) noexcept;
     void renderSynthVoices(float* const busL[kNumMixerBuses],
@@ -245,38 +270,40 @@ private:
     std::atomic<float> telemetryLastScale_{ 1.0f };
     std::atomic<float> telemetryCymbalWash_{ 0.0f };
 
-    // dusk-fizz runtime & glitch-free atomic swap state.
+    // dusk-fizz runtime & glitch-free atomic swap state. The audio thread announces the kit
+    // it renders with in renderingKit_, and a replaced kit is freed only once it is no
+    // longer announced. Rendering therefore takes no lock and never skips a block or its
+    // hits while kits are being swapped.
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    sfizz_synth_t*    activeSfizz_        = nullptr;
-    std::atomic_flag  sfizzSwapLock_      = ATOMIC_FLAG_INIT;
-    std::atomic<bool> sfizzLoaded_{ false };
-    std::atomic<bool> sfizzHasRoomBus_{ false };
-    std::atomic<bool> sfizzAutoMultiOut_{ false };
-    std::atomic<int>  sfizzRegionCount_{ 0 };
+    struct LoadedKit;
+    LoadedKit* beginKitRender() noexcept;
+    void       retireKit(LoadedKit* kit) noexcept;
 
-    static constexpr int kMaxQueuedEvents = 256;
-    std::array<QueuedSfizzEvent, kMaxQueuedEvents> queuedEvents_{};
-    int queuedEventCount_ = 0;
-    std::atomic<uint64_t> activeSynthGen_{ 0 };
-    std::atomic<bool>     pendingSynthSilence_{ false };
-    uint64_t              audioSeenSynthGen_ = 0;
+    std::atomic<LoadedKit*> activeKit_{ nullptr };    // changed only under kitStateMutex_
+    std::atomic<LoadedKit*> renderingKit_{ nullptr }; // changed only by the audio thread
+    std::atomic<bool>       pendingSynthSilence_{ false };
+
+    static constexpr int kMaxQueuedHits = 256;
+    std::array<QueuedHit, kMaxQueuedHits> queuedHits_{};
+    int queuedHitCount_ = 0;
 #endif
 
     // Persistent background loader lifecycle (non-RT, non-blocking handoff).
-    mutable std::mutex      metadataMutex_;
+    // kitStateMutex_ guards all of this and every change of activeKit_, so that a request,
+    // a completed load, the swap and what is reported about them are single steps to
+    // everyone else. The audio thread never takes it.
+    mutable std::mutex      kitStateMutex_;
     std::string             loadedKitName_{ "Built-In Acoustic 4xRR" };
     std::string             loadedKitPath_;
-    std::string             requestedKitPath_;
     std::string             lastError_;
-    std::atomic<bool>       loadingInProgress_{ false };
-    std::atomic<uint64_t>   loadGeneration_{ 0 };
-    std::mutex              workerMutex_;
+    KitReference            settledKit_;                  // named by project state while no load runs
+    KitReference            requestedKit_;                // named by it during a load
+    bool                    requestIsProjectRestore_ = false;
+    bool                    loadingInProgress_       = false;
+    bool                    hasPendingLoad_          = false;
+    bool                    workerStop_              = false;
+    std::atomic<uint64_t>   loadGeneration_{ 0 };         // also read unlocked to abandon stale loads
     std::condition_variable workerCv_;
-    bool                    workerStop_     = false;
-    bool                    hasPendingLoad_ = false;
-    std::filesystem::path   pendingPath_;
-    KitKeymap               pendingKeymap_  = KitKeymap::Count;
-    uint64_t                pendingGen_     = 0;
     std::thread             loaderThread_;
 };
 

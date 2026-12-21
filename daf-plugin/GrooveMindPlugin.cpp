@@ -23,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -270,63 +269,25 @@ protected:
         const std::string k(key);
         const std::string v(value);
 
+        // The sampler alone knows whether a requested kit was accepted, so it also keeps
+        // the kit path and keymap override that getState() saves.
+        SfzDrumSampler& sampler = engine_.sampler();
         if (k == "kit_keymap")
         {
-            std::string reloadPath;
-            KitKeymap reloadKm = KitKeymap::Count;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                const KitKeymap prevReq = requestedKeymap_;
-                if (v == "smdrums")
-                {
-                    requestedKeymap_ = KitKeymap::SMDrums;
-                    engine_.sampler().setKeymap(KitKeymap::SMDrums);
-                }
-                else if (v == "gm")
-                {
-                    requestedKeymap_ = KitKeymap::GM;
-                    engine_.sampler().setKeymap(KitKeymap::GM);
-                }
-                else if (v == "auto")
-                {
-                    requestedKeymap_ = KitKeymap::Count;
-                }
-                // Reload on every valid keymap change, including switching back to
-                // "auto" (Count), so the SFZ routing/activation is rebuilt against
-                // the restored override instead of keeping the previous manual map.
-                if (!persistedKitPath_.empty() && requestedKeymap_ != prevReq)
-                {
-                    reloadPath = persistedKitPath_;
-                    reloadKm   = requestedKeymap_;
-                }
-            }
-            if (!reloadPath.empty())
-            {
-                std::error_code ec;
-                const auto p = std::filesystem::u8path(reloadPath);
-                if (std::filesystem::is_regular_file(p, ec))
-                    engine_.sampler().loadSfzFileAsync(p, reloadKm);
-            }
+            if (const auto km = keymapOverrideFromState(v))
+                sampler.restoreKeymapOverride(*km);
         }
         else if (k == "sfz_kit_path")
         {
-            KitKeymap km = KitKeymap::Count;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                persistedKitPath_ = v;
-                km = requestedKeymap_;
-            }
-            if (v.empty())
-            {
-                engine_.sampler().unloadSfzKit();
-            }
-            else
-            {
-                std::error_code ec;
-                const auto p = std::filesystem::u8path(v);
-                if (std::filesystem::is_regular_file(p, ec))
-                    engine_.sampler().loadSfzFileAsync(p, km);
-            }
+            sampler.restoreKitPath(std::filesystem::u8path(v));
+        }
+        else if (k == kLoadSfzKitRequest)
+        {
+            const size_t sep = v.find(':');
+            if (sep == std::string::npos)
+                return;
+            if (const auto km = keymapOverrideFromState(v.substr(0, sep)))
+                sampler.loadSfzFileAsync(std::filesystem::u8path(v.substr(sep + 1)), *km);
         }
         else if (k == "workstation_state")
         {
@@ -341,29 +302,9 @@ protected:
             return String();
         const std::string k(key);
         if (k == "sfz_kit_path")
-        {
-            std::string path;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                path = persistedKitPath_;
-            }
-            if (!path.empty())
-                return String(path.c_str());
             return String(engine_.sampler().getPersistedKitPath().c_str());
-        }
         if (k == "kit_keymap")
-        {
-            KitKeymap km = KitKeymap::Count;
-            {
-                std::lock_guard<std::mutex> lock(stateMutex_);
-                km = requestedKeymap_;
-            }
-            if (km == KitKeymap::SMDrums)
-                return String("smdrums");
-            if (km == KitKeymap::GM)
-                return String("gm");
-            return String("auto");
-        }
+            return String(keymapOverrideToState(engine_.sampler().getPersistedKeymapOverride()));
         if (k == "workstation_state")
         {
             const std::string json = engine_.serializeWorkstationStateJson();
@@ -448,16 +389,18 @@ protected:
             }
             else if (fallbackFrameSr_ > 0.0 && sr == fallbackFrameSr_)
             {
-                const uint64_t frameDelta = (tp.frame >= lastFallbackFrame_)
-                    ? (tp.frame - lastFallbackFrame_) : (lastFallbackFrame_ - tp.frame);
-                const uint64_t tolerance = std::max<uint64_t>(2, lastFallbackFrames_ / 16);
+                // Playback only moves forward, so any step back is a seek, even one that is
+                // exactly one block long (a loop from frame 512 to 0 with 512-frame blocks).
                 // A stationary frame counter (e.g. a host that leaves tp.frame at
                 // zero while playing) is not a seek: only a frame jump (non-zero
                 // delta outside the expected elapsed-block window) re-anchors.
-                const bool seeked = frameDelta != 0
+                const bool rewound        = tp.frame < lastFallbackFrame_;
+                const uint64_t frameDelta = rewound ? 0 : (tp.frame - lastFallbackFrame_);
+                const uint64_t tolerance  = std::max<uint64_t>(2, lastFallbackFrames_ / 16);
+                const bool jumped = frameDelta != 0
                                  && ((frameDelta > lastFallbackFrames_ + tolerance)
                                      || (lastFallbackFrames_ > frameDelta + tolerance));
-                if (seeked)
+                if (rewound || jumped)
                     fallbackPpq_ = (static_cast<double>(tp.frame) / sr) * (bpm / 60.0);
             }
             ppq = fallbackPpq_;
@@ -620,9 +563,6 @@ private:
     uint64_t lastFallbackFrame_ = 0;
     uint64_t lastFallbackFrames_ = 0;
     double   fallbackFrameSr_ = 0.0;
-    mutable std::mutex stateMutex_;
-    KitKeymap requestedKeymap_ = KitKeymap::Count;
-    std::string persistedKitPath_;
 };
 
 Plugin* createPlugin()

@@ -46,6 +46,7 @@ void TransientDetector::reset() noexcept
     inTransient_           = false;
     holdCounter_           = 0;
     totalSamplesProcessed_ = 0;
+    peakSamplesLeft_       = 0;
 
     bandEnergies_.fill(0.0f);
     prevBandEnergies_.fill(0.0f);
@@ -147,6 +148,18 @@ size_t TransientDetector::process(const float* audioData, int numSamples,
         if (holdCounter_ > 0)
             --holdCounter_;
 
+        // Report the last onset once its attack window ends. The hold time is longer than
+        // the window, so a new onset can never overwrite one still being measured.
+        if (peakSamplesLeft_ > 0)
+        {
+            pendingOnset_.strength = std::max(pendingOnset_.strength, absSample);
+            if (--peakSamplesLeft_ == 0 && outEvents != nullptr && found < maxEvents)
+            {
+                pendingOnset_.strength = std::clamp(pendingOnset_.strength, 0.0f, 1.0f);
+                outEvents[found++] = pendingOnset_;
+            }
+        }
+
         if (!inTransient_ && holdCounter_ == 0)
         {
             if (envelopeDelta_ > minDelta && envelope_ > effectiveThreshold)
@@ -154,27 +167,17 @@ size_t TransientDetector::process(const float* audioData, int numSamples,
                 inTransient_ = true;
                 holdCounter_ = holdTimeSamples_;
 
-                if (outEvents != nullptr && found < maxEvents)
-                {
-                    // Measure attack peak over a short window from onset detection so
-                    // strength distinguishes quiet vs loud attacks instead of reflecting
-                    // only the threshold crossing amplitude.
-                    const int peakWindow = std::min(numSamples - i,
-                                                    std::max(16, static_cast<int>(sampleRate_ * 0.002)));
-                    float attackPeak = std::max(envelope_, absSample);
-                    for (int k = 1; k < peakWindow; ++k)
-                        attackPeak = std::max(attackPeak, std::fabs(audioData[i + k]));
-
-                    TransientEvent ev;
-                    ev.timeInSamples      = static_cast<double>(totalSamplesProcessed_ + i);
-                    ev.strength           = std::clamp(attackPeak, 0.0f, 1.0f);
-                    ev.lowEnergy          = bandEnergies_[0];
-                    ev.midEnergy          = bandEnergies_[1];
-                    ev.highEnergy         = bandEnergies_[2];
-                    ev.instrumentCategory = classifyInstrument(
-                        bandEnergies_[0], bandEnergies_[1], bandEnergies_[2]);
-                    outEvents[found++] = ev;
-                }
+                // Measure attack peak over a short window from onset detection so
+                // strength distinguishes quiet vs loud attacks instead of reflecting
+                // only the threshold crossing amplitude.
+                pendingOnset_.timeInSamples      = static_cast<double>(totalSamplesProcessed_ + i);
+                pendingOnset_.strength           = std::max(envelope_, absSample);
+                pendingOnset_.lowEnergy          = bandEnergies_[0];
+                pendingOnset_.midEnergy          = bandEnergies_[1];
+                pendingOnset_.highEnergy         = bandEnergies_[2];
+                pendingOnset_.instrumentCategory = classifyInstrument(
+                    bandEnergies_[0], bandEnergies_[1], bandEnergies_[2]);
+                peakSamplesLeft_ = std::max(16, static_cast<int>(sampleRate_ * 0.002)) - 1;
             }
         }
 

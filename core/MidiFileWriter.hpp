@@ -300,24 +300,17 @@ public:
         if (f == nullptr)
             return false;
 
-        const bool wrote   = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-        const bool flushed = std::fflush(f) == 0;
-        const bool closed  = std::fclose(f) == 0;
-        if (!wrote || !flushed || !closed)
-        {
-            std::error_code rmEc;
-            std::filesystem::remove(tmpPath, rmEc);
-            return false;
-        }
-
     #if defined(_WIN32)
         // A rename carries the staging file's directory-inherited permissions, so
         // when replacing an existing export copy its DACL onto the staging file
-        // first (a stricter destination DACL must not be broadened). Use the
-        // SetNamedSecurityInfo API so the destination's protected/unprotected
-        // inheritance state carries over (an unprotected DACL must keep following
-        // later parent ACL propagation). New exports keep directory inheritance.
-        // Fail without replacing if the DACL cannot be preserved.
+        // (a stricter destination DACL must not be broadened). Do it while the file
+        // is still empty and held open exclusively: once the bytes are written and
+        // the handle is closed, anyone the directory lets in could read them until
+        // the stricter DACL arrives. Use the SetNamedSecurityInfo API so the
+        // destination's protected/unprotected inheritance state carries over (an
+        // unprotected DACL must keep following later parent ACL propagation). New
+        // exports keep directory inheritance. Fail without replacing if the DACL
+        // cannot be preserved.
         if (std::filesystem::exists(path, ec))
         {
             PACL oldDacl = nullptr;
@@ -329,6 +322,7 @@ public:
             {
                 if (oldSd != nullptr)
                     ::LocalFree(oldSd);
+                std::fclose(f);
                 std::error_code rmEc;
                 std::filesystem::remove(tmpPath, rmEc);
                 return false;
@@ -346,11 +340,25 @@ public:
             ::LocalFree(oldSd);
             if (setErr != ERROR_SUCCESS)
             {
+                std::fclose(f);
                 std::error_code rmEc;
                 std::filesystem::remove(tmpPath, rmEc);
                 return false;
             }
         }
+    #endif
+
+        const bool wrote   = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+        const bool flushed = std::fflush(f) == 0;
+        const bool closed  = std::fclose(f) == 0;
+        if (!wrote || !flushed || !closed)
+        {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return false;
+        }
+
+    #if defined(_WIN32)
         // MoveFileExW with MOVEFILE_REPLACE_EXISTING maps to an NTFS rename that
         // replaces the destination atomically and leaves it intact on failure.
         if (!::MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))

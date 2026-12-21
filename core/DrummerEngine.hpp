@@ -226,7 +226,8 @@ public:
                       double hostBpm,
                       double hostPpqPosition) noexcept;
 
-    // Lock-free snapshots & subsystem accessors for UI and tests.
+    // Snapshots & subsystem accessors for UI and tests (never called on the audio thread).
+    // Arranger and edits follow a restored project at once, even before audio adopts it.
     EngineTelemetrySnapshot getTelemetry() const noexcept;
     ComposedBar             getDisplayBarSnapshot() const noexcept;
     SongArranger            getArrangerSnapshot() const noexcept;
@@ -283,7 +284,6 @@ private:
     void publishArrangerSnapshot() noexcept;
     void publishUserEditsSnapshot() noexcept;
     void publishLiveLoopSnapshot() noexcept;
-    LiveLoopBuffer getLiveLoopSnapshot() const noexcept;
 
     double sampleRate_   = 48000.0;
     int    maxBlockSize_ = 1024;
@@ -372,6 +372,11 @@ private:
     std::atomic<uint64_t>         appliedRtStateGen_{ 0 };
     mutable std::mutex            stateRestoreMutex_;
     RestoredRtState               cachedRestoredRtState_{};
+
+    // Non-RT: the arranger, edits and LiveLoop of the current project, read together.
+    // While a restore waits for processBlock() the published snapshots still belong to the
+    // previous project, so the cached restore is returned instead.
+    RestoredRtState readRtState() const noexcept;
 
     // Relaxed atomic telemetry for 3D Kit & UI status bar.
     std::atomic<bool>   telPlaying_{ false };

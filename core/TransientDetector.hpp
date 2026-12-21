@@ -38,6 +38,8 @@ public:
     void reset() noexcept;
 
     // Writes detected events into outEvents (up to maxEvents) and returns count.
+    // An event is reported once its ~2 ms attack peak is known, which may be a later call
+    // than the one holding the onset; timeInSamples is always the onset itself.
     size_t process(const float* audioData, int numSamples,
                    TransientEvent* outEvents, size_t maxEvents) noexcept;
 
@@ -84,6 +86,11 @@ private:
     bool    inTransient_           = false;
     int     holdCounter_           = 0;
     int64_t totalSamplesProcessed_ = 0;
+
+    // Onset whose attack peak is still being measured (strength holds the running peak).
+    // Kept across process() calls so block boundaries cannot change the result.
+    TransientEvent pendingOnset_{};
+    int            peakSamplesLeft_ = 0;
 
     std::array<float, kNumBands> bandEnergies_{};
     std::array<float, kNumBands> prevBandEnergies_{};

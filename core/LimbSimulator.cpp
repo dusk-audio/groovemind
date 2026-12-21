@@ -153,7 +153,9 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
                                          const DrummerModel& drummer,
                                          double bpm,
                                          ComposedBar& outBar,
-                                         const LimbBoundaryState* prevBarBoundary) const noexcept
+                                         const LimbBoundaryState* prevBarBoundary,
+                                         const UserBarEditSet* userEdits,
+                                         bool candidatesSolved) const noexcept
 {
     LimbSimulationStats stats{};
     outBar.clear();
@@ -193,11 +195,32 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
                             return a.velocity > b.velocity;
                         });
 
-    // Helper: check whether placing (timeSec, piece) on `limb` satisfies all
+    // A silenced hit (muted by the user, or replaced by the user's own hit on the same
+    // step + limb) stays in `outBar` flagged `muted` until every candidate is placed.
+    // Round 1 treats it like any other hit, so silencing one hit never moves another to a
+    // different limb. Round 2 looks past it and retries the rejected candidates, so a
+    // silenced hit cannot keep a playable one out.
+    bool seeSilenced = true;
+    bool anySilenced = false;
+    auto isIgnored = [&](const DrumEvent& existing) noexcept -> bool
+    {
+        return existing.muted && !seeSilenced;
+    };
+
+    // Helper: true when `ev` is procedural and `existing` is the user's own hit in the same step.
+    // On the same limb the user's hit replaces `ev`, so it must not push `ev` to the other hand.
+    auto isReplacedBy = [](const DrumEvent& ev, const DrumEvent& existing) noexcept -> bool
+    {
+        return ev.layer != EventLayer::UserEdit && existing.layer == EventLayer::UserEdit
+            && ev.stepIndex == existing.stepIndex;
+    };
+
+    // Helper: check whether placing `ev` at `timeSec` on `limb` satisfies all
     // already-accepted higher/equal-priority hits on `limb` (predecessor,
     // successor, and previous-bar boundary).
-    auto fitsLimb = [&](Limb limb, double timeSec, DrumPiece piece) noexcept -> bool
+    auto fitsLimb = [&](Limb limb, double timeSec, const DrumEvent& ev) noexcept -> bool
     {
+        const DrumPiece piece = ev.piece;
         const size_t lIdx = static_cast<size_t>(limb);
         if (prevBarBoundary != nullptr && prevBarBoundary->limbs[lIdx].hasPrev)
         {
@@ -214,7 +237,7 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         for (int j = 0; j < outBar.count; ++j)
         {
             const auto& existing = outBar.events[static_cast<size_t>(j)];
-            if (existing.limb != limb)
+            if (existing.limb != limb || isIgnored(existing) || isReplacedBy(ev, existing))
                 continue;
             const double existSec = existing.beatPosition * secPerBeat;
             if (std::abs(timeSec - existSec) < kSimultaneousEpsilonSec)
@@ -243,7 +266,7 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         for (int j = 0; j < outBar.count; ++j)
         {
             const auto& existing = outBar.events[static_cast<size_t>(j)];
-            if (existing.limb != limb)
+            if (existing.limb != limb || isIgnored(existing))
                 continue;
             const double existSec = existing.beatPosition * secPerBeat;
             if (existSec < timeSec && (!found || existSec > best))
@@ -265,7 +288,7 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         for (int j = 0; j < outBar.count; ++j)
         {
             const auto& existing = outBar.events[static_cast<size_t>(j)];
-            if (!isHandLimb(existing.limb))
+            if (!isHandLimb(existing.limb) || isIgnored(existing))
                 continue;
             const double existSec = existing.beatPosition * secPerBeat;
             if (existSec < timeSec && existSec > bestSec)
@@ -277,9 +300,33 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         return bestHand;
     };
 
-    for (int i = 0; i < n; ++i)
+    // Helper: add `ev` on its resolved limb. A procedural hit that resolves onto a lane the
+    // user muted, or one that holds the user's own hit, is added silenced.
+    auto addOnLimb = [&](DrumEvent ev, Limb limb) noexcept -> bool
     {
-        DrumEvent ev = sorted[static_cast<size_t>(i)];
+        ev.limb = limb;
+        if (ev.layer != EventLayer::UserEdit)
+        {
+            const UserLimbEdit* edit = (userEdits != nullptr) ? userEdits->find(ev.stepIndex, limb) : nullptr;
+            ev.muted = (edit != nullptr && edit->muteProcedural);
+            for (int j = 0; j < outBar.count && !ev.muted; ++j)
+            {
+                const auto& existing = outBar.events[static_cast<size_t>(j)];
+                ev.muted = (existing.limb == limb && isReplacedBy(ev, existing));
+            }
+        }
+        if (!outBar.add(ev))
+            return false;
+        if (ev.muted)
+            anySilenced = true;
+        else
+            ++stats.acceptedEvents;
+        return true;
+    };
+
+    // Resolve one candidate against everything placed so far; false when it cannot be played.
+    auto place = [&](const DrumEvent& ev) noexcept -> bool
+    {
         const double timeSec = ev.beatPosition * secPerBeat;
         const auto& info = getPieceInfo(ev.piece);
 
@@ -287,27 +334,20 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         //    Cannot play HiHatOpen simultaneously with HiHatClosed or HiHatPedal.
         if (info.family == DrumFamily::HiHat)
         {
-            bool hatConflict = false;
             for (int j = 0; j < outBar.count; ++j)
             {
                 const auto& existing = outBar.events[static_cast<size_t>(j)];
-                if (pieceToFamily(existing.piece) != DrumFamily::HiHat)
+                if (pieceToFamily(existing.piece) != DrumFamily::HiHat || isIgnored(existing))
                     continue;
                 if (std::abs(timeSec - existing.beatPosition * secPerBeat) < kSimultaneousEpsilonSec)
                 {
                     if ((ev.piece == DrumPiece::HiHatOpen) != (existing.piece == DrumPiece::HiHatOpen)
                         || ev.piece == existing.piece)
                     {
-                        hatConflict = true;
-                        break;
+                        ++stats.hatChokeResolved;
+                        return false;
                     }
                 }
-            }
-            if (hatConflict)
-            {
-                ++stats.hatChokeResolved;
-                ++stats.droppedConflicts;
-                continue;
             }
         }
 
@@ -315,82 +355,85 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         if (info.isFootPiece)
         {
             const Limb foot = (ev.piece == DrumPiece::Kick) ? Limb::RightFoot : Limb::LeftFoot;
-            if (!fitsLimb(foot, timeSec, ev.piece))
-            {
-                ++stats.droppedConflicts;
-                continue;
-            }
-            ev.limb = foot;
-            if (outBar.add(ev))
-                ++stats.acceptedEvents;
-            continue;
+            return fitsLimb(foot, timeSec, ev) && addOnLimb(ev, foot);
         }
 
         // 3. Hand pieces: determine primary candidate hand and fallback alternate hand.
         const bool userPinnedHand   = (ev.layer == EventLayer::UserEdit && isHandLimb(ev.limb));
+        const bool keepsHand        = userPinnedHand || (candidatesSolved && isHandLimb(ev.limb));
         const bool isFillOrFastRoll = (ev.layer == EventLayer::Fill);
         const Limb lastHandUsed     = findLastHandBefore(timeSec);
 
-        Limb primaryHand = userPinnedHand
+        Limb primaryHand = keepsHand
             ? ev.limb
             : preferredHandFor(ev.piece, drummer, isFillOrFastRoll, lastHandUsed);
         Limb altHand = otherHand(primaryHand);
 
         // If the primary hand just struck within a fast 16th interval on a tom/snare,
         // naturally alternate hands for fluid drummer sticking.
-        if (!userPinnedHand && (info.family == DrumFamily::Snare || info.family == DrumFamily::Tom))
+        if (!keepsHand && (info.family == DrumFamily::Snare || info.family == DrumFamily::Tom))
         {
             double pPrevSec = -10.0;
             if (findPrevOnLimb(primaryHand, timeSec, pPrevSec) && (timeSec - pPrevSec) < 0.16)
             {
-                if (fitsLimb(altHand, timeSec, ev.piece))
+                if (fitsLimb(altHand, timeSec, ev))
                     std::swap(primaryHand, altHand);
             }
         }
 
         Limb chosenHand = primaryHand;
-        bool assigned   = false;
-
-        if (fitsLimb(primaryHand, timeSec, ev.piece))
+        if (!fitsLimb(primaryHand, timeSec, ev))
         {
-            chosenHand = primaryHand;
-            assigned   = true;
-        }
-        else if (!userPinnedHand && fitsLimb(altHand, timeSec, ev.piece))
-        {
+            if (userPinnedHand || !fitsLimb(altHand, timeSec, ev))
+                return false;
             chosenHand = altHand;
-            assigned   = true;
-            ++stats.reassignedLimbs;
-        }
-
-        if (!assigned)
-        {
-            ++stats.droppedConflicts;
-            continue;
         }
 
         // Prevent duplicate simultaneous non-flam strikes on the exact same drum piece.
-        bool duplicateSamePiece = false;
         for (int j = 0; j < outBar.count; ++j)
         {
             const auto& prev = outBar.events[static_cast<size_t>(j)];
             if (std::abs(prev.beatPosition - ev.beatPosition) * secPerBeat < kSimultaneousEpsilonSec
-                && prev.piece == ev.piece && !ev.flam)
-            {
-                duplicateSamePiece = true;
-                break;
-            }
-        }
-        if (duplicateSamePiece)
-        {
-            ++stats.droppedConflicts;
-            continue;
+                && prev.piece == ev.piece && !ev.flam && !isIgnored(prev))
+                return false;
         }
 
-        ev.limb = chosenHand;
-        if (outBar.add(ev))
-            ++stats.acceptedEvents;
+        if (!addOnLimb(ev, chosenHand))
+            return false;
+        if (chosenHand != primaryHand)
+            ++stats.reassignedLimbs;
+        return true;
+    };
+
+    std::array<int, ComposedBar::kMaxEvents> rejected{};
+    int rejectedCount = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (!place(sorted[static_cast<size_t>(i)]))
+            rejected[static_cast<size_t>(rejectedCount++)] = i;
     }
+
+    if (anySilenced)
+    {
+        seeSilenced = false;
+        stats.hatChokeResolved = 0; // every choked candidate is judged again below
+        int stillRejected = 0;
+        for (int r = 0; r < rejectedCount; ++r)
+        {
+            if (!place(sorted[static_cast<size_t>(rejected[static_cast<size_t>(r)])]))
+                ++stillRejected;
+        }
+        rejectedCount = stillRejected;
+
+        int kept = 0;
+        for (int j = 0; j < outBar.count; ++j)
+        {
+            if (!outBar.events[static_cast<size_t>(j)].muted)
+                outBar.events[static_cast<size_t>(kept++)] = outBar.events[static_cast<size_t>(j)];
+        }
+        outBar.count = kept;
+    }
+    stats.droppedConflicts = rejectedCount;
 
     // Restore chronological nominal beat order for downstream consumers.
     stableInsertionSort(outBar.events.begin(), outBar.events.begin() + outBar.count,

@@ -9,10 +9,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
+#include <utility>
 
 namespace groovemind
 {
@@ -501,6 +504,26 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
     return res;
 }
 
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+struct SfzDrumSampler::LoadedKit
+{
+    sfizz_synth_t* synth       = nullptr;
+    KitKeymap      keymap      = KitKeymap::GM;
+    bool           hasRoomBus  = false;
+    bool           autoRouted  = false;
+    int            regionCount = 0;
+
+    LoadedKit() = default;
+    ~LoadedKit()
+    {
+        if (synth != nullptr)
+            sfizz_free(synth);
+    }
+    LoadedKit(const LoadedKit&) = delete;
+    LoadedKit& operator=(const LoadedKit&) = delete;
+};
+#endif
+
 SfzDrumSampler::SfzDrumSampler()
 {
     busCompGain_.fill(1.0f);
@@ -509,22 +532,16 @@ SfzDrumSampler::SfzDrumSampler()
 
 SfzDrumSampler::~SfzDrumSampler()
 {
-    loadGeneration_.fetch_add(1, std::memory_order_acq_rel);
     {
-        std::lock_guard<std::mutex> lock(workerMutex_);
-        workerStop_     = true;
-        hasPendingLoad_ = false;
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        supersedeLoadsLocked();
+        workerStop_ = true;
     }
     workerCv_.notify_all();
     if (loaderThread_.joinable())
         loaderThread_.join();
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
-    sfizz_synth_t* old = activeSfizz_;
-    activeSfizz_ = nullptr;
-    sfizzSwapLock_.clear(std::memory_order_release);
-    if (old != nullptr)
-        sfizz_free(old);
+    delete activeKit_.exchange(nullptr);
 #endif
 }
 
@@ -533,20 +550,20 @@ void SfzDrumSampler::prepare(double sampleRate, int maxBlockSize)
     const double sr = std::clamp(sampleRate, 8000.0, 192000.0);
     const int    bs = std::clamp(maxBlockSize, 32, 8192);
 
-#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
-    sampleRate_.store(sr, std::memory_order_release);
-    maxBlockSize_.store(bs, std::memory_order_release);
-    if (activeSfizz_ != nullptr)
     {
-        sfizz_set_sample_rate(activeSfizz_, static_cast<float>(sr));
-        sfizz_set_samples_per_block(activeSfizz_, bs);
-    }
-    sfizzSwapLock_.clear(std::memory_order_release);
-#else
-    sampleRate_.store(sr, std::memory_order_release);
-    maxBlockSize_.store(bs, std::memory_order_release);
+        // Under the kit lock so that a load finishing right now either is updated here or
+        // sees the new values when it activates its kit.
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        sampleRate_.store(sr, std::memory_order_release);
+        maxBlockSize_.store(bs, std::memory_order_release);
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+        if (LoadedKit* const kit = activeKit_.load())
+        {
+            sfizz_set_sample_rate(kit->synth, static_cast<float>(sr));
+            sfizz_set_samples_per_block(kit->synth, bs);
+        }
 #endif
+    }
 
     reset();
 }
@@ -588,10 +605,9 @@ void SfzDrumSampler::reset() noexcept
     accumEventCount_ = 0;
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    // Audio-thread-owned invalidation: bump the synth generation so the next
-    // render/trigger call clears stale queued events, and request that any
-    // sounding SFZ voices be silenced on the render thread.
-    activeSynthGen_.fetch_add(1, std::memory_order_release);
+    // The active kit may be swapped at any time, so any sounding SFZ voices are
+    // silenced by the next render, which holds on to the kit it works with.
+    queuedHitCount_ = 0;
     pendingSynthSilence_.store(true, std::memory_order_release);
 #endif
     telemetryActiveVoices_.store(0, std::memory_order_relaxed);
@@ -602,7 +618,11 @@ bool SfzDrumSampler::loadSfzFileSync(const std::filesystem::path& sfzPath,
                                      KitKeymap keymapOverride,
                                      std::string* errorOut)
 {
-    const uint64_t gen = loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        gen = supersedeLoadsLocked();
+    }
     return loadSfzFileInternal(sfzPath, keymapOverride, gen, false, errorOut);
 }
 
@@ -612,238 +632,245 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
                                          bool enforceGen,
                                          std::string* errorOut)
 {
+    const auto fail = [&](const std::string& err) -> bool
+    {
+        if (errorOut) *errorOut = err;
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        // After a newer request, the loading state and what is persisted belong to that one.
+        if (loadGeneration_.load(std::memory_order_acquire) == expectedGen)
+        {
+            lastError_ = err;
+            dropRequestLocked();
+        }
+        return false;
+    };
+
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     std::error_code ec;
     if (!std::filesystem::is_regular_file(sfzPath, ec))
-    {
-        const std::string err = "SFZ file not found: " + sfzPath.u8string();
-        if (errorOut) *errorOut = err;
-        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
-        {
-            std::lock_guard<std::mutex> lock(metadataMutex_);
-            lastError_ = err;
-        }
-        return false;
-    }
+        return fail("SFZ file not found: " + sfzPath.u8string());
 
     const std::string pathUtf8 = sfzPath.u8string();
     const auto prep = preprocessDrumSfz(sfzPath, keymapOverride);
     if (prep.limitExceeded)
-    {
-        const std::string err = !prep.errorMessage.empty() ? prep.errorMessage : "SFZ preprocessing limit exceeded";
-        if (errorOut) *errorOut = err;
-        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
-        {
-            std::lock_guard<std::mutex> lock(metadataMutex_);
-            lastError_ = err;
-        }
-        return false;
-    }
+        return fail(!prep.errorMessage.empty() ? prep.errorMessage : "SFZ preprocessing limit exceeded");
 
     if (enforceGen && loadGeneration_.load(std::memory_order_acquire) != expectedGen)
         return false;
 
-    sfizz_synth_t* fresh = sfizz_create_synth();
-    if (fresh == nullptr)
-    {
-        const std::string err = "Failed to initialize dusk-fizz synth";
-        if (errorOut) *errorOut = err;
-        return false;
-    }
+    auto fresh = std::make_unique<LoadedKit>();
+    fresh->synth = sfizz_create_synth();
+    if (fresh->synth == nullptr)
+        return fail("Failed to initialize dusk-fizz synth");
 
     const double configuredSr = sampleRate_.load(std::memory_order_acquire);
     const int    configuredBs = maxBlockSize_.load(std::memory_order_acquire);
-    sfizz_set_sample_rate(fresh, static_cast<float>(configuredSr));
-    sfizz_set_samples_per_block(fresh, configuredBs);
-    sfizz_set_num_voices(fresh, 64);
+    sfizz_set_sample_rate(fresh->synth, static_cast<float>(configuredSr));
+    sfizz_set_samples_per_block(fresh->synth, configuredBs);
+    sfizz_set_num_voices(fresh->synth, 64);
 
     bool ok = false;
-    bool autoRouted = false;
     if (prep.alreadyMultiOut)
     {
-        ok = sfizz_load_file(fresh, pathUtf8.c_str());
+        ok = sfizz_load_file(fresh->synth, pathUtf8.c_str());
     }
     else
     {
-        ok = sfizz_load_string(fresh, pathUtf8.c_str(), prep.routedSfzText.c_str());
-        if (ok && sfizz_get_num_regions(fresh) > 0)
-        {
-            autoRouted = true;
-        }
+        ok = sfizz_load_string(fresh->synth, pathUtf8.c_str(), prep.routedSfzText.c_str());
+        if (ok && sfizz_get_num_regions(fresh->synth) > 0)
+            fresh->autoRouted = true;
         else
-        {
-            ok = sfizz_load_file(fresh, pathUtf8.c_str());
-            autoRouted = false;
-        }
+            ok = sfizz_load_file(fresh->synth, pathUtf8.c_str());
     }
 
-    const int regions = ok ? sfizz_get_num_regions(fresh) : 0;
-    if (!ok || regions <= 0)
+    fresh->keymap      = prep.detectedKeymap;
+    fresh->hasRoomBus  = prep.hasRoomBus;
+    fresh->regionCount = ok ? sfizz_get_num_regions(fresh->synth) : 0;
+    if (fresh->regionCount <= 0)
+        return fail("No playable SFZ regions found in " + sfzPath.filename().u8string());
+
+    std::string label = sfzPath.stem().u8string();
+    std::replace(label.begin(), label.end(), '_', ' ');
+
+    LoadedKit* previous = nullptr;
     {
-        sfizz_free(fresh);
-        const std::string err = "No playable SFZ regions found in " + sfzPath.filename().u8string();
-        if (errorOut) *errorOut = err;
-        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
-        {
-            std::lock_guard<std::mutex> lock(metadataMutex_);
-            lastError_ = err;
-        }
-        return false;
-    }
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        const bool isNewest = (loadGeneration_.load(std::memory_order_acquire) == expectedGen);
+        if (enforceGen && !isNewest)
+            return false;
 
-    // Atomic pointer swap: check generation and re-sync sample rate / block size
-    // under the swap lock. Never touch audio-thread queuedEventCount_ here —
-    // increment activeSynthGen_ so the audio thread invalidates its queue cleanly.
-    while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
-    if (enforceGen && loadGeneration_.load(std::memory_order_acquire) != expectedGen)
-    {
-        sfizzSwapLock_.clear(std::memory_order_release);
-        sfizz_free(fresh);
-        return false;
-    }
-    const double curSr = sampleRate_.load(std::memory_order_acquire);
-    const int    curBs = maxBlockSize_.load(std::memory_order_acquire);
-    if (curSr != configuredSr)
-        sfizz_set_sample_rate(fresh, static_cast<float>(curSr));
-    if (curBs != configuredBs)
-        sfizz_set_samples_per_block(fresh, curBs);
-    sfizz_synth_t* previous = activeSfizz_;
-    activeSfizz_ = fresh;
-    activeSynthGen_.fetch_add(1, std::memory_order_release);
-    sfizzLoaded_.store(true, std::memory_order_release);
-    sfizzHasRoomBus_.store(prep.hasRoomBus, std::memory_order_relaxed);
-    sfizzAutoMultiOut_.store(autoRouted, std::memory_order_relaxed);
-    sfizzRegionCount_.store(regions, std::memory_order_relaxed);
-    activeKeymap_.store(static_cast<int>(prep.detectedKeymap), std::memory_order_relaxed);
-    sfizzSwapLock_.clear(std::memory_order_release);
+        // prepare() may have run since the synth was configured.
+        const double curSr = sampleRate_.load(std::memory_order_acquire);
+        const int    curBs = maxBlockSize_.load(std::memory_order_acquire);
+        if (curSr != configuredSr)
+            sfizz_set_sample_rate(fresh->synth, static_cast<float>(curSr));
+        if (curBs != configuredBs)
+            sfizz_set_samples_per_block(fresh->synth, curBs);
 
-    if (previous != nullptr)
-        sfizz_free(previous);
-
-    {
-        std::lock_guard<std::mutex> lock(metadataMutex_);
-        if (!enforceGen || loadGeneration_.load(std::memory_order_acquire) == expectedGen)
-        {
-            std::string label = sfzPath.stem().u8string();
-            std::replace(label.begin(), label.end(), '_', ' ');
-            loadedKitName_    = label;
-            loadedKitPath_    = pathUtf8;
-            requestedKitPath_ = pathUtf8;
-            lastError_.clear();
-        }
+        // Every kit that becomes active is also what gets reported and settled on, even when
+        // a newer request is already loading; that one then has it to fall back to.
+        loadedKitName_ = std::move(label);
+        loadedKitPath_ = pathUtf8;
+        settledKit_    = { pathUtf8, keymapOverride };
+        lastError_.clear();
+        if (isNewest)
+            loadingInProgress_ = false;
+        activeKeymap_.store(static_cast<int>(fresh->keymap), std::memory_order_relaxed);
+        previous = activeKit_.exchange(fresh.release());
     }
+    retireKit(previous);
     return true;
 #else
     (void)sfzPath;
     (void)keymapOverride;
-    (void)expectedGen;
     (void)enforceGen;
-    const std::string err = "dusk-fizz SFZ backend was not enabled in this build";
-    if (errorOut) *errorOut = err;
-    std::lock_guard<std::mutex> lock(metadataMutex_);
-    lastError_ = err;
-    return false;
+    return fail("dusk-fizz SFZ backend was not enabled in this build");
 #endif
 }
 
-void SfzDrumSampler::workerLoop()
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+SfzDrumSampler::LoadedKit* SfzDrumSampler::beginKitRender() noexcept
 {
+    // Announce first, then check that the kit is still active. Both sides are sequentially
+    // consistent: either this sees the swap and moves on to the new kit, or retireKit()
+    // sees the announcement and waits.
+    LoadedKit* kit = activeKit_.load();
     for (;;)
     {
-        std::filesystem::path path;
-        KitKeymap keymap = KitKeymap::Count;
-        uint64_t gen = 0;
-
-        {
-            std::unique_lock<std::mutex> lock(workerMutex_);
-            workerCv_.wait(lock, [this]() { return workerStop_ || hasPendingLoad_; });
-            if (workerStop_)
-                return;
-            path           = std::move(pendingPath_);
-            keymap         = pendingKeymap_;
-            gen            = pendingGen_;
-            hasPendingLoad_ = false;
-        }
-
-        if (loadGeneration_.load(std::memory_order_acquire) != gen)
-            continue;
-
-        std::string err;
-        const bool ok = loadSfzFileInternal(path, keymap, gen, true, &err);
-        if (loadGeneration_.load(std::memory_order_acquire) == gen)
-        {
-            if (!ok)
-            {
-                std::lock_guard<std::mutex> mlock(metadataMutex_);
-                if (loadGeneration_.load(std::memory_order_acquire) == gen)
-                    requestedKitPath_ = loadedKitPath_;
-            }
-            loadingInProgress_.store(false, std::memory_order_release);
-        }
+        renderingKit_.store(kit);
+        LoadedKit* const current = activeKit_.load();
+        if (current == kit)
+            return kit;
+        kit = current;
     }
+}
+
+void SfzDrumSampler::retireKit(LoadedKit* kit) noexcept
+{
+    if (kit == nullptr)
+        return;
+    // At most the rest of one audio block.
+    while (renderingKit_.load() == kit)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    delete kit;
+}
+#endif
+
+void SfzDrumSampler::workerLoop()
+{
+    std::unique_lock<std::mutex> lock(kitStateMutex_);
+    for (;;)
+    {
+        workerCv_.wait(lock, [this]() { return workerStop_ || hasPendingLoad_; });
+        if (workerStop_)
+            return;
+        hasPendingLoad_ = false;
+        const KitReference kit = requestedKit_;
+        const uint64_t gen = loadGeneration_.load(std::memory_order_acquire);
+
+        lock.unlock();
+        loadSfzFileInternal(std::filesystem::u8path(kit.path), kit.keymapOverride, gen, true, nullptr);
+        lock.lock();
+    }
+}
+
+// Ends the async load under way, if any, without its kit: it failed or was superseded.
+void SfzDrumSampler::dropRequestLocked() noexcept
+{
+    if (loadingInProgress_ && requestIsProjectRestore_)
+        settledKit_ = std::move(requestedKit_);
+    hasPendingLoad_    = false;
+    loadingInProgress_ = false;
+}
+
+uint64_t SfzDrumSampler::supersedeLoadsLocked() noexcept
+{
+    dropRequestLocked();
+    return loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void SfzDrumSampler::requestKitLocked(KitReference kit, bool isProjectRestore)
+{
+    // Non-blocking replacement handoff onto a persistent background worker:
+    // selecting Kit B while Kit A is loading never joins/blocks the caller.
+    if (!loaderThread_.joinable())
+        loaderThread_ = std::thread(&SfzDrumSampler::workerLoop, this);
+    supersedeLoadsLocked();
+    requestedKit_            = std::move(kit);
+    requestIsProjectRestore_ = isProjectRestore;
+    loadingInProgress_       = true;
+    hasPendingLoad_          = true;
+    workerCv_.notify_one();
 }
 
 void SfzDrumSampler::loadSfzFileAsync(const std::filesystem::path& sfzPath, KitKeymap keymapOverride)
 {
-    // Non-blocking replacement handoff onto a persistent background worker:
-    // selecting Kit B while Kit A is loading never joins/blocks the caller.
-    const uint64_t gen = loadGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    requestKitLocked({ sfzPath.u8string(), keymapOverride }, false);
+}
 
+void SfzDrumSampler::restoreKitPath(const std::filesystem::path& sfzPath)
+{
+    if (sfzPath.empty())
     {
-        std::lock_guard<std::mutex> mlock(metadataMutex_);
-        requestedKitPath_ = sfzPath.u8string();
+        unloadSfzKit();
+        return;
     }
-    loadingInProgress_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    requestKitLocked({ sfzPath.u8string(), persistedKitLocked().keymapOverride }, true);
+}
 
-    {
-        std::lock_guard<std::mutex> lock(workerMutex_);
-        pendingPath_    = sfzPath;
-        pendingKeymap_  = keymapOverride;
-        pendingGen_     = gen;
-        hasPendingLoad_ = true;
-        if (!loaderThread_.joinable())
-            loaderThread_ = std::thread(&SfzDrumSampler::workerLoop, this);
-    }
-    workerCv_.notify_one();
+void SfzDrumSampler::restoreKeymapOverride(KitKeymap keymapOverride)
+{
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    if (keymapOverride != KitKeymap::Count && loadedKitPath_.empty())
+        activeKeymap_.store(static_cast<int>(keymapOverride), std::memory_order_relaxed);
+
+    KitReference kit = persistedKitLocked();
+    if (kit.keymapOverride == keymapOverride)
+        return;
+    kit.keymapOverride = keymapOverride;
+    // The SFZ routing depends on the keymap, so the kit has to be loaded again. If it was
+    // still loading, the new request stands in for that one and keeps its kind.
+    if (kit.path.empty())
+        settledKit_ = std::move(kit);
+    else
+        requestKitLocked(std::move(kit), !loadingInProgress_ || requestIsProjectRestore_);
 }
 
 void SfzDrumSampler::unloadSfzKit()
 {
-    // Non-blocking cancellation of any pending or in-flight load.
-    loadGeneration_.fetch_add(1, std::memory_order_acq_rel);
-    {
-        std::lock_guard<std::mutex> lock(workerMutex_);
-        hasPendingLoad_ = false;
-    }
-    loadingInProgress_.store(false, std::memory_order_release);
-
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    while (sfizzSwapLock_.test_and_set(std::memory_order_acquire)) {}
-    sfizz_synth_t* prev = activeSfizz_;
-    activeSfizz_ = nullptr;
-    activeSynthGen_.fetch_add(1, std::memory_order_release);
-    sfizzLoaded_.store(false, std::memory_order_release);
-    sfizzRegionCount_.store(0, std::memory_order_relaxed);
-    sfizzAutoMultiOut_.store(false, std::memory_order_relaxed);
-    sfizzHasRoomBus_.store(false, std::memory_order_relaxed);
-    sfizzSwapLock_.clear(std::memory_order_release);
-    if (prev != nullptr)
-        sfizz_free(prev);
+    LoadedKit* previous = nullptr;
 #endif
-
     {
-        std::lock_guard<std::mutex> lock(metadataMutex_);
+        std::lock_guard<std::mutex> lock(kitStateMutex_);
+        supersedeLoadsLocked(); // cancels any pending or in-flight load without waiting for it
+        settledKit_.path.clear();
+        if (settledKit_.keymapOverride != KitKeymap::Count)
+            activeKeymap_.store(static_cast<int>(settledKit_.keymapOverride), std::memory_order_relaxed);
         loadedKitName_ = "Built-In Acoustic 4xRR";
         loadedKitPath_.clear();
-        requestedKitPath_.clear();
         lastError_.clear();
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+        previous = activeKit_.exchange(nullptr);
+#endif
     }
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    retireKit(previous);
+#endif
 }
 
 std::string SfzDrumSampler::getPersistedKitPath() const
 {
-    std::lock_guard<std::mutex> lock(metadataMutex_);
-    return !requestedKitPath_.empty() ? requestedKitPath_ : loadedKitPath_;
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    return persistedKitLocked().path;
+}
+
+KitKeymap SfzDrumSampler::getPersistedKeymapOverride() const
+{
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    return persistedKitLocked().keymapOverride;
 }
 
 SfzDrumSampler::DynamicDecision SfzDrumSampler::computeDynamicLayer(
@@ -926,29 +953,13 @@ void SfzDrumSampler::triggerHit(DrumPiece piece, float velocity, Limb limb, int 
     }
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    const uint64_t curGen = activeSynthGen_.load(std::memory_order_acquire);
-    if (audioSeenSynthGen_ != curGen)
-    {
-        queuedEventCount_  = 0;
-        audioSeenSynthGen_ = curGen;
-    }
-    if (sfizzLoaded_.load(std::memory_order_acquire))
-    {
-        if (queuedEventCount_ < kMaxQueuedEvents)
-        {
-            const auto km = static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed));
-            auto& ev = queuedEvents_[static_cast<size_t>(queuedEventCount_++)];
-            ev.delay    = safeDelay;
-            ev.midiNote = static_cast<int>(pieceToMidiNote(piece, km));
-            ev.hdVel    = dyn.triggeredVel;
-            ev.isOff    = false;
-        }
-        return;
-    }
-#endif
-
+    // Which kit plays this hit, SFZ or built-in, is only known once the block renders.
+    if (queuedHitCount_ < kMaxQueuedHits)
+        queuedHits_[static_cast<size_t>(queuedHitCount_++)] = { safeDelay, piece, clampedVel, dyn };
+#else
     // Built-in multi-velocity 4x round-robin acoustic synth kit fallback.
     triggerSynthVoice(piece, dyn, clampedVel, safeDelay);
+#endif
 }
 
 void SfzDrumSampler::triggerMidiNote(int midiNote, float velocity, int delaySamples) noexcept
@@ -1443,59 +1454,49 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
     bool sfzProvidesRoom = false;
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    if (sfizzLoaded_.load(std::memory_order_acquire))
+    if (LoadedKit* const kit = beginKitRender())
     {
-        // Non-blocking try-lock matching Dusk Studio's RT render guard.
-        if (!sfizzSwapLock_.test_and_set(std::memory_order_acquire))
+        if (pendingSynthSilence_.exchange(false, std::memory_order_acq_rel))
+            sfizz_all_sound_off(kit->synth);
+        if (numFrames <= maxBlockSize_.load(std::memory_order_acquire))
         {
-            const uint64_t curGen = activeSynthGen_.load(std::memory_order_acquire);
-            if (audioSeenSynthGen_ != curGen)
+            // Dispatch delay-ordered queued hits into dusk-fizz.
+            stableInsertionSort(queuedHits_.begin(), queuedHits_.begin() + queuedHitCount_,
+                                [](const QueuedHit& a, const QueuedHit& b) {
+                                    return a.delay < b.delay;
+                                });
+            for (int i = 0; i < queuedHitCount_; ++i)
             {
-                queuedEventCount_  = 0;
-                audioSeenSynthGen_ = curGen;
+                const auto& hit = queuedHits_[static_cast<size_t>(i)];
+                sfizz_send_hd_note_on(kit->synth, std::clamp(hit.delay, 0, numFrames - 1),
+                                      static_cast<int>(pieceToMidiNote(hit.piece, kit->keymap)),
+                                      hit.dyn.triggeredVel);
             }
-            if (pendingSynthSilence_.exchange(false, std::memory_order_acq_rel) && activeSfizz_ != nullptr)
-                sfizz_all_sound_off(activeSfizz_);
-            if (activeSfizz_ != nullptr && numFrames <= maxBlockSize_.load(std::memory_order_acquire))
-            {
-                // Dispatch delay-ordered queued events into dusk-fizz.
-                stableInsertionSort(queuedEvents_.begin(), queuedEvents_.begin() + queuedEventCount_,
-                                    [](const QueuedSfizzEvent& a, const QueuedSfizzEvent& b) {
-                                        return a.delay < b.delay;
-                                    });
-                for (int i = 0; i < queuedEventCount_; ++i)
-                {
-                    const auto& ev = queuedEvents_[static_cast<size_t>(i)];
-                    const int d = std::clamp(ev.delay, 0, numFrames - 1);
-                    if (ev.isOff)
-                        sfizz_send_hd_note_off(activeSfizz_, d, ev.midiNote, 0.0f);
-                    else
-                        sfizz_send_hd_note_on(activeSfizz_, d, ev.midiNote, ev.hdVel);
-                }
-                queuedEventCount_ = 0;
+            queuedHitCount_ = 0;
 
-                float* chans[kNumMixerBuses * 2];
-                for (int b = 0; b < kNumMixerBuses; ++b)
-                {
-                    chans[b * 2 + 0] = busL[b];
-                    chans[b * 2 + 1] = busR[b];
-                }
-                sfizz_render_block(activeSfizz_, chans, kNumMixerBuses * 2, numFrames);
-                telemetryActiveVoices_.store(sfizz_get_num_active_voices(activeSfizz_), std::memory_order_relaxed);
-                sfzProvidesRoom = sfizzHasRoomBus_.load(std::memory_order_relaxed);
-                renderedBySfizz = true;
+            float* chans[kNumMixerBuses * 2];
+            for (int b = 0; b < kNumMixerBuses; ++b)
+            {
+                chans[b * 2 + 0] = busL[b];
+                chans[b * 2 + 1] = busR[b];
             }
-            sfizzSwapLock_.clear(std::memory_order_release);
-        }
-        else
-        {
-            // Swap in flight for ~1 us: drop queued events cleanly and output silence for 1 block.
-            queuedEventCount_ = 0;
-            accumEventCount_  = 0;
-            sampleClock_ += numFrames;
-            return;
+            sfizz_render_block(kit->synth, chans, kNumMixerBuses * 2, numFrames);
+            telemetryActiveVoices_.store(sfizz_get_num_active_voices(kit->synth), std::memory_order_relaxed);
+            sfzProvidesRoom = kit->hasRoomBus;
+            renderedBySfizz = true;
         }
     }
+    else
+    {
+        // Built-in multi-velocity 4x round-robin acoustic synth kit fallback.
+        for (int i = 0; i < queuedHitCount_; ++i)
+        {
+            const auto& hit = queuedHits_[static_cast<size_t>(i)];
+            triggerSynthVoice(hit.piece, hit.dyn, hit.velocity, hit.delay);
+        }
+        queuedHitCount_ = 0;
+    }
+    renderingKit_.store(nullptr);
 #endif
 
     if (!renderedBySfizz)
@@ -1512,25 +1513,22 @@ SfzSamplerTelemetry SfzDrumSampler::getTelemetry() const
     t.lastRoundRobin   = telemetryLastRR_.load(std::memory_order_relaxed);
     t.lastDynamicScale = telemetryLastScale_.load(std::memory_order_relaxed);
     t.cymbalWashLevel  = telemetryCymbalWash_.load(std::memory_order_relaxed);
-    t.activeKeymap     = static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed));
-    t.loadingInProgress = loadingInProgress_.load(std::memory_order_acquire);
 
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    t.activeKeymap      = static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed));
+    t.loadingInProgress = loadingInProgress_;
+    t.kitName           = loadedKitName_;
+    t.kitPath           = loadedKitPath_;
+    t.lastError         = lastError_;
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    t.duskFizzAvailable  = true;
-    t.sfzLoaded          = sfizzLoaded_.load(std::memory_order_acquire);
-    t.regionCount        = sfizzRegionCount_.load(std::memory_order_relaxed);
-    t.autoRoutedMultiOut = sfizzAutoMultiOut_.load(std::memory_order_relaxed);
-#else
-    t.duskFizzAvailable  = false;
-    t.sfzLoaded          = false;
-#endif
-
+    t.duskFizzAvailable = true;
+    if (const LoadedKit* const kit = activeKit_.load())
     {
-        std::lock_guard<std::mutex> lock(metadataMutex_);
-        t.kitName   = loadedKitName_;
-        t.kitPath   = loadedKitPath_;
-        t.lastError = lastError_;
+        t.sfzLoaded          = true;
+        t.regionCount        = kit->regionCount;
+        t.autoRoutedMultiOut = kit->autoRouted;
     }
+#endif
     return t;
 }
 

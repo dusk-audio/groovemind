@@ -594,12 +594,12 @@ void GrooveComposer::applyUserEdits(const UserBarEditSet& edits,
 {
     const double stepBeats = candidates.barLengthBeats / static_cast<double>(std::max(1, candidates.subdivisions));
 
-    // Note: Do NOT delete procedural candidates by provisional candidate limb for
-    // `muteProcedural` before LimbSimulator::solve() — open-handed drummers like Casey
-    // reassign candidate hands, so limb mutes are enforced strictly post-solve against
-    // resolved limbs. Only replace/compact when inserting explicit `addHit` user edits,
-    // and guarantee every UserEdit fits in the 128-event capacity by reclaiming lowest-
-    // priority procedural slots if needed.
+    // Note: Do NOT delete procedural candidates by provisional candidate limb here, neither
+    // for `muteProcedural` nor for the lane an `addHit` takes over: open-handed drummers like
+    // Casey reassign candidate hands, so LimbSimulator::solve() silences both kinds by the
+    // limb a hit resolves to. Only insert the `addHit` user edits, and guarantee every
+    // UserEdit fits in the 128-event capacity by reclaiming lowest-priority procedural
+    // slots if needed.
     int writeIdx = 0;
     for (int j = 0; j < candidates.count; ++j)
     {
@@ -695,38 +695,9 @@ LimbSimulationStats GrooveComposer::composeBar(const CompositionContext& ctx,
         applyUserEdits(*userEdits, ctx, candidates);
 
     // 5. Biomechanical 4-limb playability solver (resolves all layer/reach/boundary conflicts).
-    const LimbSimulationStats stats = limbSim_.solve(candidates, drummer, ctx.bpm, outBar, prevBarBoundary);
-
-    // 5b. Enforce user muteProcedural edits strictly against final resolved limbs
-    //     so neither open-handed assignment nor hand reassignment breaks lane mutes.
-    if (userEdits != nullptr && userEdits->count > 0 && outBar.count > 0)
-    {
-        int writeIdx = 0;
-        for (int j = 0; j < outBar.count; ++j)
-        {
-            const auto& ev = outBar.events[static_cast<size_t>(j)];
-            bool suppressed = false;
-            if (ev.layer != EventLayer::UserEdit)
-            {
-                for (int i = 0; i < userEdits->count; ++i)
-                {
-                    const auto& ed = userEdits->edits[static_cast<size_t>(i)];
-                    if (ed.active && ed.muteProcedural && ev.stepIndex == ed.step && ev.limb == ed.limb)
-                    {
-                        suppressed = true;
-                        break;
-                    }
-                }
-            }
-            if (!suppressed)
-            {
-                if (writeIdx != j)
-                    outBar.events[static_cast<size_t>(writeIdx)] = ev;
-                ++writeIdx;
-            }
-        }
-        outBar.count = writeIdx;
-    }
+    //    It also applies the user's lane mutes and replacements against the resolved limbs, so
+    //    neither open-handed assignment nor hand reassignment breaks them.
+    const LimbSimulationStats stats = limbSim_.solve(candidates, drummer, ctx.bpm, outBar, prevBarBoundary, userEdits);
 
     // 6. Advanced feel modeling (pocket delays, push/pull, swing, power/timing variation)
     //    with post-feel playability preservation.
