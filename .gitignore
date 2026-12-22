@@ -1,0 +1,61 @@
+# Build outputs
+build/
+build-*/
+build_*/
+release/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+
+# Compiled binaries and plugin bundles
+*.so
+*.dll
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.exe
+*.clap
+*.vst3/
+*.lv2/
+*.component/
+
+# Audio and MIDI training assets
+*.wav
+*.WAV
+*.mid
+*.MID
+*.midi
+*.MIDI
+*.aif
+*.aiff
+*.flac
+*.mp3
+*.ogg
+
+# Python / ML scratch
+*.npz
+*.npy
+*.pkl
+*.pt
+*.pth
+*.onnx
+__pycache__/
+*.pyc
+
+# Editor / OS
+.vscode/
+.idea/
+.clangd/
+.cache/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+*.log
+*.tmp
