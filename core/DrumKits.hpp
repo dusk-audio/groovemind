@@ -13,19 +13,21 @@
 namespace groovemind
 {
 
+// Projects save these numbers. The first four take the places of the tones the built-in kit once had:
+// Acoustic, Brush, Electronic and Hybrid.
 enum StockKit : int
 {
     KIT_OF_THE_DRUMMER = 0, // the one the drummer brings along, or the style asks for
+    KIT_SOFT_BRUSHES,
+    KIT_CLUB,
+    KIT_DUSTY,
     KIT_STUDIO,
     KIT_VINTAGE,
     KIT_ROAD,
     KIT_WAREHOUSE,
     KIT_PRECISION,
     KIT_JAZZ,
-    KIT_SOFT_BRUSHES,
     KIT_TRAIN_BRUSHES,
-    KIT_DUSTY,
-    KIT_CLUB,
     kNumKits
 };
 
@@ -41,17 +43,23 @@ struct StockKitInfo
 
 inline constexpr std::array<StockKitInfo, kNumKits> kStockKits = {{
     { "",             "Drummer's Kit",  "",                   "Whatever suits the drummer and the style", false, 0 },
+    { "softbrushes",  "Soft Brushes",   "Soft_Brushes.sfz",   "Wire brushes on a deep snare",             true,  1 },
+    { "club",         "Club Machine",   "Club_Machine.sfz",   "A drum machine",                           false, 2 },
+    { "dusty",        "Dusty Breaks",   "Dusty_Breaks.sfz",   "Worn drums on tape",                       false, 3 },
     { "studio",       "Studio Maple",   "Studio_Maple.sfz",   "Big, clean and even",                      false, 0 },
     { "vintage",      "Dry Vintage",    "Dry_Vintage.sfz",    "Tea towels on the heads, a dead room",     false, 0 },
     { "road",         "Open Road",      "Open_Road.sfz",      "Dark and round, in a wooden room",         false, 0 },
     { "warehouse",    "Warehouse",      "Warehouse.sfz",      "Heavy drums in a big live hall",           false, 0 },
     { "precision",    "Precision",      "Precision.sfz",      "Small, fast and exact",                    false, 0 },
     { "jazz",         "Jazz Club",      "Jazz_Club.sfz",      "Tuned high, open, heard from above",       false, 0 },
-    { "softbrushes",  "Soft Brushes",   "Soft_Brushes.sfz",   "Wire brushes on a deep snare",             true,  1 },
     { "trainbrushes", "Train Brushes",  "Train_Brushes.sfz",  "Bright brushes, close and quick",          true,  1 },
-    { "dusty",        "Dusty Breaks",   "Dusty_Breaks.sfz",   "Worn drums on tape",                       false, 0 },
-    { "club",         "Club Machine",   "Club_Machine.sfz",   "A drum machine",                           false, 2 },
 }};
+
+// The order to list them in.
+inline constexpr std::array<int, kNumKits> kStockKitsInOrder{
+    KIT_OF_THE_DRUMMER, KIT_STUDIO, KIT_VINTAGE, KIT_ROAD, KIT_WAREHOUSE, KIT_PRECISION, KIT_JAZZ,
+    KIT_SOFT_BRUSHES, KIT_TRAIN_BRUSHES, KIT_DUSTY, KIT_CLUB
+};
 
 inline constexpr const char* kStockKitPackId = "com.duskaudio.groovemind.kits";
 

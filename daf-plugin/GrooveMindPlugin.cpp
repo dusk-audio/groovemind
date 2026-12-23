@@ -199,7 +199,7 @@ protected:
             return;
 
         const ParamSpec& spec = kParamSpecs[index];
-        parameter.hints      = kParameterIsAutomatable;
+        parameter.hints      = kParameterIsAutomatable | (isRetiredParam(index) ? kParameterIsHidden : 0u);
         parameter.name       = spec.name;
         parameter.shortName  = spec.name;
         parameter.symbol     = spec.symbol;

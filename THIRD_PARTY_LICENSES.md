@@ -76,7 +76,7 @@ recordings.
 
 ## Groove MIDI Dataset — CC BY 4.0
 
-The recorded fills of `Expansions/GrooveMind Fills.gmpak` (801 fills) are cut from the fill
+The recorded fills of `Expansions/GrooveMind Fills.gmpak` (901 fills) are cut from the fill
 performances of the Groove MIDI Dataset by `tools/make_gmd_fills.py` (see `DATASETS.md`). The dataset is
 made available by Google LLC under
 [Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/):

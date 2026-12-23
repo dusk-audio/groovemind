@@ -79,6 +79,13 @@ def slugify(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "fills"
 
 
+def style_id_from(text):
+    """--style-id as given. It names two files of the pack, so it has to be a plain file name."""
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", text):
+        raise argparse.ArgumentTypeError("%r: use letters, digits, '-', '_' and '.', and no dot in front" % text)
+    return text
+
+
 def midi_files(paths):
     """Every .mid / .midi file named, or every one in a named folder."""
     out = []
@@ -119,7 +126,7 @@ def main(argv=None):
                     help="a .mid/.midi file or a folder of them (may be given more than once)")
     ap.add_argument("--out", required=True, help="the MiniPak folder to write")
     ap.add_argument("--name", default="My Fills", help="name of the pack and its style")
-    ap.add_argument("--style-id", default="", help="style id (default: from --name)")
+    ap.add_argument("--style-id", type=style_id_from, default=None, help="style id (default: from --name)")
     ap.add_argument("--id", default="", help="pack id (default: user-fills.<style-id>)")
     ap.add_argument("--bpm", type=float, default=0.0,
                     help="tempo of the recordings (default: the first tempo of each MIDI file)")

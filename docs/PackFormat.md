@@ -14,7 +14,8 @@ A pool is a file in the pack's `fills/` folder:
 
 `beats` (up to 4) is the length. A fill ends on a bar line or on beat 3, so it starts that much earlier.
 `bpm` is the tempo it was played at, `notes` a flat list of beat (from the start of the fill), General
-MIDI note and velocity. Entries that make no sense are left out.
+MIDI note and velocity. Entries that make no sense are left out, and so are fills of more than 256 notes
+and whatever a style would get beyond 2048 fills.
 
 There are two ways to say who plays a pool, and neither changes how a style plays otherwise:
 
@@ -37,5 +38,7 @@ looks for a recording that is like it (`core/RecordedFills.cpp`):
 - A length chosen by hand is kept to a quarter of a beat.
 - When no recording comes close, or the player holds brushes, the fill is made up.
 
-The timing of a recording is kept. Its velocities count relative to its loudest note, and Intensity and
-Dynamics work on them as they do on any fill.
+The timing of a recording is kept, with one exception: where a style in sixteenths plays swung eighths
+(Swing at 30% or more, with the swing grid on eighths), the fill moves to the grid and swings with the rest
+of the kit. Its velocities count relative to its loudest note, and Intensity and Dynamics work on them as
+they do on any fill.

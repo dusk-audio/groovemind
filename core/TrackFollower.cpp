@@ -15,6 +15,7 @@ namespace
 constexpr double kBeatsPerBar = 4.0;
 constexpr double kSlackBeats  = 0.10;    // hosts start and loop a little beside the barline
 constexpr double kJumpBeats   = 0.25;    // less than that is rounding, or a change of tempo
+constexpr double kRounding    = 0.002;   // of the positions hosts report
 constexpr double kCycleRest   = 16.5;    // beats a cycle may be silent at its end. More than that may be a muted track
 constexpr double kNever       = -1.0e9;
 constexpr float  kNoSignal    = 5.0e-4f; // -66 dB
@@ -196,6 +197,7 @@ void TrackListener::reset() noexcept
     detector_.reset();
     now_ = last_ = Bar{};
     end_          = 0.0;
+    endSample_    = 0;
     soundedAt_    = kNever;
     resting_      = true;
     quietFor_     = quietAfter_;
@@ -227,7 +229,7 @@ void TrackListener::listen(const float* left, const float* right, int count, dou
     }
 
     const int64_t start = detector_.samplesSeen();
-    const bool steady = stretchCount_ > 0 && !jumped && std::abs(beatAt(start) - beat) < 0.002
+    const bool steady = stretchCount_ > 0 && !jumped && std::abs(beatAt(start) - beat) < kRounding
         && std::abs(beatsPerSample / stretches_[static_cast<size_t>(stretchCount_ - 1)].beatsPerSample - 1.0) < 1.0e-3;
     if (!steady)
     {
@@ -259,6 +261,7 @@ void TrackListener::listen(const float* left, const float* right, int count, dou
         detector_.process(left + done, right + done, n, [this](const Onset& onset) noexcept { enter(onset); });
         done += n;
         end_ = beat + done * beatsPerSample;
+        endSample_ = detector_.samplesSeen();
         if (sounds)
             soundedAt_ = end_;
         if (last_.index >= 0 && detector_.samplesSeen() >= last_.settled)
@@ -273,6 +276,11 @@ void TrackListener::rest(HeardTrack& track) noexcept
 {
     if (resting_)
         return;
+    // The detector is a moment behind. Silence brings out what it has not reported yet.
+    constexpr std::array<float, 256> kSilence{};
+    for (int left = detector_.delay(); left > 0; left -= static_cast<int>(kSilence.size()))
+        detector_.process(kSilence.data(), kSilence.data(), std::min(left, static_cast<int>(kSilence.size())),
+                          [this](const Onset& onset) noexcept { enter(onset); });
     turnTo(-1, 0.0, true, track);
     turnTo(-1, 0.0, true, track); // the bar that has just ended, too
     resting_  = true;
@@ -288,7 +296,7 @@ void TrackListener::turnTo(int bar, double beat, bool jumped, HeardTrack& track)
     if (now_.whole && now_.index >= 0 && end_ > (now_.index + 1) * kBeatsPerBar - kSlackBeats)
     {
         last_         = now_;
-        last_.settled = detector_.samplesSeen() + detector_.delay();
+        last_.settled = endSample_ + detector_.delay();
         if (!track.heard(last_.index)) // in time for the bar that begins, see foreseen()
             file(last_, track);
     }
@@ -308,6 +316,7 @@ void TrackListener::turnTo(int bar, double beat, bool jumped, HeardTrack& track)
     now_.index = bar;
     now_.whole = bar >= 0 && beat - bar * kBeatsPerBar < kSlackBeats;
     now_.cutIn = jumped;
+    now_.late  = jumped && beat - bar * kBeatsPerBar > kRounding;
     now_.from  = detector_.samplesSeen();
 }
 
@@ -355,12 +364,14 @@ void TrackListener::file(const Bar& bar, HeardTrack& track) noexcept
     if (track.heard(bar.index))
     {
         // Two things are better taken from the last time: what a jump cut into, which looks like an
-        // onset, and what the detector could not tell yet when the song went elsewhere.
+        // onset, and what the detector could not tell yet when the song went elsewhere. Where nothing
+        // sounds after a jump, the jump cut into nothing: a downbeat that is gone has been taken out.
         const HeardBar before = track.bar(bar.index);
+        const bool     cut    = bar.cutIn && (bar.late || heard.level[0] > 0 || heard.level[1] > 0);
         const double unsure = static_cast<double>(std::max<int64_t>(0, bar.settled - detector_.samplesSeen()))
                             * stretches_[static_cast<size_t>(std::max(0, stretchCount_ - 1))].beatsPerSample * HeardBar::kTicksPerBeat;
         for (int t = 0; t < HeardBar::kTicks; ++t)
-            if ((bar.cutIn && t < 2) || t >= HeardBar::kTicks - unsure)
+            if ((cut && t < 2) || t >= HeardBar::kTicks - unsure)
                 heard.level[static_cast<size_t>(t)] = before.level[static_cast<size_t>(t)];
         if (sameStory(before, heard))
             return;

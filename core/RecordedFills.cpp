@@ -72,13 +72,18 @@ bool readRecordedFill(const JsonValue& item, RecordedFill& fill, std::vector<Rec
     for (size_t i = 0; i + 2 < flat.size(); i += 3)
     {
         const float beat = flat[i].asFloat();
-        if (beat < fill.beats)
+        if (beat >= 0.0f && beat < fill.beats)
             notes.push_back({ beat, std::clamp(flat[i + 2].asFloat() / 127.0f, 0.0f, 1.0f), midiNoteToPiece(flat[i + 1].asInt()) });
     }
     std::stable_sort(notes.begin() + static_cast<std::ptrdiff_t>(first), notes.end(),
                      [](const RecordedNote& a, const RecordedNote& b) { return a.beat < b.beat; });
     fill.firstNote = static_cast<uint32_t>(first);
     fill.noteCount = static_cast<uint32_t>(notes.size() - first);
+    if (fill.noteCount > RecordedFill::kMaxNotes)
+    {
+        notes.resize(first);
+        return false;
+    }
     return fill.noteCount > 0;
 }
 
@@ -95,6 +100,8 @@ bool RecordedFillPool::load(const std::filesystem::path& file, std::string* erro
     }
     for (const auto& item : root["fills"].asArray())
     {
+        if (fills.size() == kMaxFills)
+            break;
         RecordedFill fill;
         if (!readRecordedFill(item, fill, notes))
             continue;
@@ -119,11 +126,13 @@ bool RecordedFillPool::load(const std::filesystem::path& file, std::string* erro
 
 void RecordedFillPool::add(const RecordedFillPool& other)
 {
-    const auto shift = static_cast<uint32_t>(notes.size());
-    notes.insert(notes.end(), other.notes.begin(), other.notes.end());
     for (RecordedFill fill : other.fills)
     {
-        fill.firstNote += shift;
+        if (fills.size() == kMaxFills)
+            break;
+        const auto first = other.notes.begin() + fill.firstNote;
+        fill.firstNote = static_cast<uint32_t>(notes.size());
+        notes.insert(notes.end(), first, first + fill.noteCount);
         fills.push_back(fill);
     }
     measure();
@@ -132,13 +141,18 @@ void RecordedFillPool::add(const RecordedFillPool& other)
 // Put the fills in an order that only depends on what they are, and place each among the others.
 void RecordedFillPool::measure()
 {
-    auto key = [this](const RecordedFill& f) noexcept {
-        const RecordedNote& first = notes[f.firstNote];
-        const RecordedNote& last  = notes[f.firstNote + f.noteCount - 1];
-        return std::make_tuple(f.strokes, f.beats, f.bpm, f.noteCount, f.loudest, f.triplets,
-                               first.beat, first.velocity, last.beat, last.velocity);
+    auto key = [](const RecordedFill& f) noexcept {
+        return std::make_tuple(f.strokes, f.beats, f.bpm, f.noteCount, f.loudest, f.triplets);
     };
-    std::stable_sort(fills.begin(), fills.end(), [&](const RecordedFill& a, const RecordedFill& b) { return key(a) < key(b); });
+    auto notesOf = [this](const RecordedFill& f) { return notes.begin() + static_cast<std::ptrdiff_t>(f.firstNote); };
+    std::stable_sort(fills.begin(), fills.end(), [&](const RecordedFill& a, const RecordedFill& b) {
+        if (key(a) != key(b))
+            return key(a) < key(b);
+        return std::lexicographical_compare(notesOf(a), notesOf(a) + a.noteCount, notesOf(b), notesOf(b) + b.noteCount,
+                                            [](const RecordedNote& x, const RecordedNote& y) {
+                                                return std::tie(x.beat, x.velocity, x.piece) < std::tie(y.beat, y.velocity, y.piece);
+                                            });
+    });
     for (size_t i = 0; i < fills.size(); ++i)
         fills[i].busy = fills.size() < 2 ? 0.5f : static_cast<float>(i) / static_cast<float>(fills.size() - 1);
 }

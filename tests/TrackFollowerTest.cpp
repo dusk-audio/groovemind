@@ -327,6 +327,40 @@ void testCyclesSettle()
     check(plays(track, 1, accents({ 0, 5, 9, 14 })) && plays(track, 0, part[0]), "A bar that has changed is heard anew");
 }
 
+void testTheLastNoteCounts()
+{
+    // It has only just begun when the song stops, and the detector is a moment behind.
+    for (const double bpm : { 120.0, 171.0, 240.0 })
+    {
+        const Part part = { accents({ 0, 8 }), accents({ 0, 6, 15 }) };
+        const Tape tape{ perform(part, bpm, kRate), bpm };
+        HeardTrack track;
+        TrackListener ear;
+        ear.prepare(kRate);
+        tape.play(ear, track, 0.0, 8.0);
+        ear.rest(track);
+        check(plays(track, 1, part[1]), "The last note before the end is heard at " + std::to_string(static_cast<int>(bpm)) + " BPM:" + text(ticksOf(track.bar(1))));
+    }
+}
+
+void testADownbeatCanGo()
+{
+    const Tape with{ perform({ accents({ 0, 6, 10 }), accents({ 0, 8 }) }, 120.0, kRate), 120.0 };
+    const Tape without{ perform({ accents({ 6, 10 }), accents({ 0, 8 }) }, 120.0, kRate), 120.0 };
+    HeardTrack track;
+    TrackListener ear;
+    ear.prepare(kRate);
+    with.play(ear, track, 0.0, 8.0);
+    ear.rest(track);
+    check(plays(track, 0, accents({ 0, 6, 10 })), "The downbeat is heard");
+    with.play(ear, track, 0.04, 8.0);
+    ear.rest(track);
+    check(plays(track, 0, accents({ 0, 6, 10 })), "Whoever comes in behind it has not heard that it is gone");
+    without.play(ear, track, 0.0, 8.0);
+    ear.rest(track);
+    check(plays(track, 0, accents({ 6, 10 })) && plays(track, 1, accents({ 0, 8 })), "Taken out of the track, it is gone:" + text(ticksOf(track.bar(0))));
+}
+
 void testSilenceIsARestOnlyInMusic()
 {
     const Part part = { accents({ 0, 6 }), accents({ 0, 8 }), accents({ 0, 10 }) };
@@ -936,12 +970,58 @@ void testEngineFollows()
     const auto plan = engine->getSessionRegionPlan(4);
     check(plan.followed.bars() == 4 && plan.followed.accent(0, 3) > 0.0f && plan.followed.accent(0, 4) == 0.0f, "The editor knows the accents");
 
+    // At half time only every other step is played, on screen as well.
+    engine->setParameter(PARAM_TEMPO_FEEL, 2.0f);
+    const auto slow = engine->getSessionRegionPlan(4);
+    bool played = false, between = false;
+    for (int bar = 0; bar < 4; ++bar)
+        for (int step = 0; step < 16; ++step)
+            (step % 2 == 0 ? played : between) |= slow.followed.accent(bar, step) > 0.0f;
+    check(slow.feel == TempoFeel::HalfTime && played && !between, "At half time the accents go to the steps that are played");
+    engine->setParameter(PARAM_TEMPO_FEEL, 0.0f);
+
     engine->setParameter(PARAM_FOLLOW_ENABLED, 0.0f);
     check(kicksInView(*engine, 8) == own && !engine->getSessionRegionPlan(0).followed.knows(0), "Switched off, the part is the drummer's own again");
     engine->setParameter(PARAM_FOLLOW_ENABLED, 1.0f);
+    const auto firstBar = [&] {
+        Steps kicks;
+        const auto bar = engine->getDisplayBarSnapshot();
+        for (int i = 0; i < bar.count; ++i)
+            if (const auto& ev = bar.events[static_cast<size_t>(i)]; bar.barIndex == 0 && ev.piece == DrumPiece::Kick && !ev.muted)
+                kicks.insert(ev.stepIndex);
+        return kicks;
+    };
+    Steps ownBar;
+    std::copy_if(own.begin(), own.end(), std::inserter(ownBar, ownBar.end()), [](int step) { return step < 16; });
+    host.play(tape, 0.0, 1.0);
+    const Steps followedBar = firstBar();
     engine->forgetTrack();
+    host.play(tape, 1.0, 1.1);
+    check(followedBar != ownBar && firstBar() == ownBar, "Forgetting the track changes the bar that is playing");
     host.stop(0.0);
     check(kicksInView(*engine, 8) == own, "So it is after forgetting the track");
+}
+
+// A bar that has only just ended is filed a moment later. By then it may not be wanted any more.
+void testForgettingIsFinal()
+{
+    const Tape tape{ perform(times(4, { accents({ 0, 3, 6, 10 }) }), 120.0, kRate), 120.0 };
+    auto engine = std::make_unique<DrummerEngine>();
+    Host host(*engine);
+    const std::string blank = engine->serializeWorkstationStateJson();
+    host.play(tape, 0.0, 4.05);
+    check(engine->heardTrack().barsHeard() == 1, "A bar is known as soon as it has ended");
+    engine->forgetTrack();
+    host.play(tape, 4.05, 6.0);
+    host.stop(6.0);
+    check(engine->heardTrack().barsHeard() == 0, "What is forgotten does not come back");
+    host.play(tape, 0.0, 4.05);
+    check(engine->applyWorkstationStateJson(blank), "Another project opens");
+    host.stop(4.05);
+    check(engine->heardTrack().barsHeard() == 0, "What was played before belongs to the last project");
+    host.play(tape, 4.0, 8.0);
+    host.stop(8.0);
+    check(engine->heardTrack().barsHeard() == 1 && plays(engine->heardTrack(), 1, accents({ 0, 3, 6, 10 })), "And listening goes on");
 }
 
 void testFollowingIsSaved()
@@ -1017,6 +1097,8 @@ int main()
     testBarsBelongToTheSong();
     testOnlyWholeBarsCount();
     testCyclesSettle();
+    testTheLastNoteCounts();
+    testADownbeatCanGo();
     testSilenceIsARestOnlyInMusic();
     testSilenceBeforeAJump();
     testKickGoesWithTheAccents();
@@ -1029,6 +1111,7 @@ int main()
     testFollowingIsPlayable();
     testFreeDrummerFollows();
     testEngineFollows();
+    testForgettingIsFinal();
     testFollowingIsSaved();
     testEngineKeepsItsPlace();
 

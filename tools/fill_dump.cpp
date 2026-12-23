@@ -62,6 +62,7 @@ int main(int argc, char** argv)
             base.session.fillAmount = 0.80f;
             base.session.regionBars = 4;  // the loop below is four bars: every fourth is a region end
             base.session.timekeeper = TimekeeperFocus::HiHat;
+            base.session.brushes    = style.session.brushes || drummers.get(0).brushes;
             const CompositionContext globals = base;
 
             for (int bar = 0; bar < 4; ++bar)

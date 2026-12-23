@@ -12,6 +12,18 @@
 namespace groovemind
 {
 
+namespace
+{
+// Whether `file` is in `dir`, wherever dots and links in its path lead.
+bool liesIn(const std::filesystem::path& dir, const std::filesystem::path& file)
+{
+    std::error_code noDir, noFile;
+    const auto from = std::filesystem::canonical(dir, noDir);
+    const auto at   = std::filesystem::canonical(file, noFile);
+    return !noDir && !noFile && std::mismatch(from.begin(), from.end(), at.begin(), at.end()).first == from.end();
+}
+} // namespace
+
 int ExpansionManager::scanDirectory(const std::filesystem::path& expansionsDir,
                                     StyleLibrary& styles,
                                     DrummerLibrary& drummers)
@@ -137,9 +149,12 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
             if (!std::filesystem::is_regular_file(sfzPath, ec))
                 continue;
 
-            // GrooveMind's own kits are chosen by parameter, not from the list of SFZ kits.
+            // GrooveMind's own kits are chosen by parameter, not from the list of SFZ kits. They load
+            // without anybody asking for that file, so it has to be one of the pack's.
             if (info.id == kStockKitPackId)
             {
+                if (!liesIn(pakDir, sfzPath))
+                    continue;
                 stockKits_.resize(kNumKits);
                 for (int k = 1; k < kNumKits; ++k)
                 {

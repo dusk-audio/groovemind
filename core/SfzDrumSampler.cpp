@@ -778,7 +778,6 @@ void SfzDrumSampler::prepare(double sampleRate, int maxBlockSize)
             sfizz_set_sample_rate(kit->synth, static_cast<float>(sr));
             sfizz_set_samples_per_block(kit->synth, bs);
         }
-        silenceDepartingKit();
         departingBuf_.assign(static_cast<size_t>(bs) * kNumMixerBuses * 2, 0.0f);
 #endif
     }
@@ -837,7 +836,7 @@ void SfzDrumSampler::reset() noexcept
     // silenced by the next render, which holds on to the kit it works with.
     queuedHitCount_ = 0;
     pendingSynthSilence_.store(true, std::memory_order_release);
-    silenceDepartingKit();
+    pendingDepartSilence_.store(true, std::memory_order_release);
 #endif
     telemetryActiveVoices_.store(0, std::memory_order_relaxed);
     telemetryCymbalWash_.store(0.0f, std::memory_order_relaxed);
@@ -870,6 +869,7 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
         if (loadGeneration_.load(std::memory_order_acquire) == expectedGen)
         {
             lastError_ = err;
+            ++failedLoads_;
             dropRequestLocked();
         }
         return false;
@@ -1028,25 +1028,13 @@ void SfzDrumSampler::retireKit(LoadedKit* kit) noexcept
     {
         // Until it has faded, or not much longer than that if the audio has stopped.
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        for (;;)
-        {
-            LoadedKit* expected = kit;
-            if ((kit->faded.load() || std::chrono::steady_clock::now() >= deadline)
-                && departingKit_.compare_exchange_strong(expected, nullptr))
-                break;
+        while (!kit->faded.load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        departingKit_.store(nullptr); // nobody but this thread takes it out
+        while (fadingKit_.load() == kit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
     delete kit;
-}
-
-void SfzDrumSampler::silenceDepartingKit() noexcept
-{
-    if (LoadedKit* const kit = departingKit_.exchange(nullptr))
-    {
-        kit->faded.store(true);
-        departingKit_.store(kit);
-    }
 }
 
 void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
@@ -1054,11 +1042,19 @@ void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
                                         float* const busR[kNumMixerBuses],
                                         int numFrames) noexcept
 {
-    if (departingKit_.load(std::memory_order_relaxed) == nullptr)
-        return;
-    LoadedKit* const kit = departingKit_.exchange(nullptr);
+    const bool silence = pendingDepartSilence_.exchange(false, std::memory_order_acq_rel);
+    LoadedKit* const kit = departingKit_.load();
     if (kit == nullptr)
         return;
+    // As in beginKitRender(). The kit stays in its place meanwhile, or another one could take it.
+    fadingKit_.store(kit);
+    if (departingKit_.load() != kit)
+    {
+        fadingKit_.store(nullptr);
+        return;
+    }
+    if (silence)
+        kit->faded.store(true);
     const auto frames = static_cast<size_t>(numFrames);
     // It may still have been the active one when this block began.
     if (kit != justRendered && !kit->faded.load() && departingBuf_.size() >= frames * kNumMixerBuses * 2)
@@ -1083,7 +1079,7 @@ void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
         if (kit->fade <= 0.0f)
             kit->faded.store(true);
     }
-    departingKit_.store(kit);
+    fadingKit_.store(nullptr);
 }
 #endif
 
@@ -1902,10 +1898,11 @@ bool SfzDrumSampler::runsAheadOfClock(int numFrames) noexcept
 {
     const int64_t now     = clockNs();
     const double  elapsed = static_cast<double>(now - lastRender_.exchange(now, std::memory_order_relaxed)) * 1.0e-9;
-    const double  lead    = std::max(0.0, secondsAhead_ - elapsed);
-    secondsAhead_ = lead + numFrames / sampleRate_.load(std::memory_order_relaxed);
+    // Without the block that is asked for now: playing live, a large one comes no earlier than others.
+    lead_         = std::max(0.0, secondsAhead_ - elapsed);
+    secondsAhead_ = lead_ + numFrames / sampleRate_.load(std::memory_order_relaxed);
     // Once ahead it stays a bounce until the lead is gone.
-    bouncing_ = secondsAhead_ > kBounceSeconds || (bouncing_ && lead > 0.0);
+    bouncing_ = lead_ > kBounceSeconds || (bouncing_ && lead_ > 0.0);
     return bouncing_;
 }
 
@@ -1931,7 +1928,7 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     // A bounce has the time to wait for a kit, and nobody could undo its drums changing late.
-    if (secondsAhead_ > kWaitForKitSeconds && kitPatience_ > 0.0)
+    if (lead_ > kWaitForKitSeconds && kitPatience_ > 0.0)
     {
         const int64_t from = clockNs();
         waitForKit(std::chrono::milliseconds(static_cast<int>(kitPatience_ * 1000.0)));
@@ -2054,6 +2051,7 @@ SfzSamplerTelemetry SfzDrumSampler::getTelemetry() const
         t.kitName           = loadedKitName_;
     t.kitPath           = loadedKitPath_;
     t.lastError         = lastError_;
+    t.failedLoads       = failedLoads_;
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     t.duskFizzAvailable = true;
     if (const LoadedKit* const kit = activeKit_.load())

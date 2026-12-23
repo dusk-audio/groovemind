@@ -11,6 +11,7 @@
 #include "SongArranger.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -61,8 +62,14 @@ public:
             uint8_t  order; // 0 = note-off, 1 = note-on
         };
 
-        std::vector<TimedMsg> msgs;
-        msgs.reserve(bars.size() * 64);
+        struct Note
+        {
+            uint32_t from, to; // ticks
+            uint8_t  pitch, velocity;
+        };
+
+        std::vector<Note> notes;
+        notes.reserve(bars.size() * 32);
 
         double barStartBeat = 0.0;
         // A crisp 32nd-note gate for hits. Sweeps and swirls last as long as they are played, minus
@@ -85,13 +92,38 @@ public:
                 const uint8_t note = pieceToMidiNote(ev.piece, keymap);
                 const uint8_t vel  = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ev.velocity * 127.0f)), 1, 127));
 
-                // Channel 10 (0-based channel 9)
-                msgs.push_back({ tickOn, 0x99u, note, vel, 1u });
-                msgs.push_back({ tickOn + lengthInTicks(ev), 0x89u, note, 0u, 0u });
+                notes.push_back({ tickOn, tickOn + lengthInTicks(ev), note, vel });
             }
             barStartBeat += bar.barLengthBeats;
         }
 
+        std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b) { return a.from < b.from; });
+        // A note ends when the same drum sounds again: its note-off names only the pitch, and would cut
+        // off the other one. Two on the same tick end where the next one after them begins.
+        constexpr uint32_t kNever = 0xFFFFFFFFu;
+        std::array<uint32_t, 128> next{}, after{};
+        next.fill(kNever);
+        after.fill(kNever);
+        for (auto note = notes.rbegin(); note != notes.rend(); ++note)
+        {
+            uint32_t& begins = next[note->pitch];
+            uint32_t& behind = after[note->pitch];
+            if (note->from != begins)
+            {
+                behind = begins;
+                begins = note->from;
+            }
+            note->to = std::min(note->to, behind);
+        }
+
+        std::vector<TimedMsg> msgs;
+        msgs.reserve(notes.size() * 2);
+        for (const auto& note : notes)
+        {
+            // Channel 10 (0-based channel 9)
+            msgs.push_back({ note.from, 0x99u, note.pitch, note.velocity, 1u });
+            msgs.push_back({ note.to,   0x89u, note.pitch, 0u, 0u });
+        }
         std::stable_sort(msgs.begin(), msgs.end(), [](const TimedMsg& a, const TimedMsg& b) {
             if (a.tick != b.tick) return a.tick < b.tick;
             return a.order < b.order;

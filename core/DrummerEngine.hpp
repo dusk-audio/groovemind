@@ -371,6 +371,15 @@ private:
     HeardTrack           heard_;
     TrackListener        listener_;
 
+    // The audio thread writes heard_ as it listens. Other threads forget or restore it with
+    // rewriteHeard(), and the two never write at the same time.
+    template <typename Restore>
+    void rewriteHeard(Restore&& restore) noexcept;
+    std::mutex           heardMutex_;
+    std::atomic<bool>    rewritingHeard_{ false };
+    std::atomic<bool>    listening_{ false };
+    std::atomic<bool>    dropListened_{ false };
+
     // Pre-allocated audio scratch buffers for sampler -> mixer routing (zero alloc in processBlock).
     std::array<std::vector<float>, kNumMixerBuses> scratchBusL_;
     std::array<std::vector<float>, kNumMixerBuses> scratchBusR_;
@@ -409,22 +418,25 @@ private:
     {
         bool    active = false;
         uint8_t note   = 36;
-        int     samplesRemaining = 0;
+        int     samplesRemaining = 0; // from the start of the block
         bool    onBeat = false; // lasts as long as a sweep or swirl: ends at `beat` on the song's clock
         double  beat   = 0.0;
     };
     static constexpr int kMaxPendingNoteOffs = 64;
     std::array<PendingNoteOff, kMaxPendingNoteOffs> pendingNoteOffs_{};
 
-    // A swirl held on the MIDI input. Delays count samples from the start of the next block.
+    // A swirl held on the MIDI input, and those let go of since the last block. Delays count samples
+    // from the start of the next block.
     struct HeldSwirl
     {
         bool  held   = false;
         float level  = 0.0f;
         int   from   = -1;   // it began there, or earlier
-        int   to     = -1;   // it ended there, or not yet
+        int   to     = -1;   // it ended there
     };
-    HeldSwirl heldSwirl_{};
+    HeldSwirl                heldSwirl_{};
+    std::array<HeldSwirl, 8> endedSwirls_{};
+    int                      endedSwirlCount_ = 0;
     double    idleBeat_ = 0.0;   // the clock a swirl turns by while nothing plays
     bool      brushes_  = false; // what the current bar was composed for
 

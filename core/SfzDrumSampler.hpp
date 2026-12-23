@@ -56,6 +56,7 @@ struct SfzSamplerTelemetry
     std::string kitName;
     std::string kitPath;
     std::string lastError;
+    uint32_t    failedLoads        = 0;     // so far: the same error may come twice
 };
 
 struct SfzPreprocessResult
@@ -303,7 +304,8 @@ private:
     // How far rendering has got ahead of real time, on the audio thread. Others only read when
     // that was last at work.
     std::atomic<int64_t> lastRender_{ 0 }; // ns on the steady clock
-    double secondsAhead_ = 0.0;
+    double secondsAhead_ = 0.0;  // once the block under way has been rendered
+    double lead_         = 0.0;  // when it was asked for
     bool   bouncing_     = false;
     double kitPatience_  = 0.0; // seconds a bounce may still wait for kits
     std::array<float, 4> roomLpState_{};
@@ -333,7 +335,6 @@ private:
     // The new kit in, the old one out: hand it to retireKit() once the lock is free.
     LoadedKit* swapKitLocked(LoadedKit* fresh) noexcept;
     void       retireKit(LoadedKit* kit) noexcept;
-    void       silenceDepartingKit() noexcept;
     void       renderDepartingKit(const LoadedKit* justRendered,
                                   float* const busL[kNumMixerBuses],
                                   float* const busR[kNumMixerBuses],
@@ -342,11 +343,13 @@ private:
     std::atomic<LoadedKit*> activeKit_{ nullptr };    // changed only under kitStateMutex_
     std::atomic<bool>       sfzBrushKit_{ false };    // ... and so is this, for the kit in it
     std::atomic<LoadedKit*> renderingKit_{ nullptr }; // changed only by the audio thread
-    // The replaced kit while its last notes fade. Whoever takes it out may use it: the audio
-    // thread, which puts it back after each block, or retireKit(), which frees it.
+    // The replaced kit while its last notes fade. swapKitLocked() puts it in and retireKit() takes it
+    // out; the audio thread announces that it uses it in fadingKit_, as it does with renderingKit_.
     std::atomic<LoadedKit*> departingKit_{ nullptr };
+    std::atomic<LoadedKit*> fadingKit_{ nullptr };
     std::vector<float>      departingBuf_;            // audio thread
     std::atomic<bool>       pendingSynthSilence_{ false };
+    std::atomic<bool>       pendingDepartSilence_{ false };
 
     static constexpr int kMaxQueuedHits = 256;
     std::array<QueuedHit, kMaxQueuedHits> queuedHits_{};
@@ -361,6 +364,7 @@ private:
     std::string             loadedKitName_{ "Built-In Acoustic 4xRR" };
     std::string             loadedKitPath_;
     std::string             lastError_;
+    uint32_t                failedLoads_             = 0;
     KitReference            settledKit_;                  // named by project state while no load runs
     KitReference            requestedKit_;                // named by it during a load
     bool                    requestIsProjectRestore_ = false;

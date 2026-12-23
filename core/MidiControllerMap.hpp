@@ -14,6 +14,7 @@
 namespace groovemind
 {
 
+// Projects save these numbers, so new targets go to the end.
 enum class MidiControlTarget : int16_t
 {
     None = -1,
@@ -28,19 +29,9 @@ enum class MidiControlTarget : int16_t
     Swing,
     AccentAmount,
     FillMode,
-    FillAmount,
     FillComplexity,
     FillLength,
     TriggerFill,
-    KickSnarePattern,
-    Timekeeper,
-    TimekeeperPattern,
-    GhostNotes,
-    Dynamics,
-    Percussion,
-    Brushes,
-    Swirl,
-    Regenerate,
     LiveLoopToggle,
     ArrangerToggle,
     FollowAmount,
@@ -54,22 +45,35 @@ enum class MidiControlTarget : int16_t
     MixerPercGain,
     MixerDelaySend,
     MixerDelayFeedback,
+    FillAmount,
+    KickSnarePattern,
+    Timekeeper,
+    TimekeeperPattern,
+    GhostNotes,
+    Dynamics,
+    Percussion,
+    Brushes,
+    Swirl,
+    Regenerate,
     Count
 };
 
 static constexpr int kNumMidiTargets = static_cast<int>(MidiControlTarget::Count);
+// Version 0.2.0 knows this many, and refuses a project that names another.
+static constexpr int kNumFirstMidiTargets = static_cast<int>(MidiControlTarget::MixerDelayFeedback) + 1;
+static_assert(kNumFirstMidiTargets == 27);
 
 static constexpr const char* kMidiTargetNames[kNumMidiTargets] = {
     "Style", "Drummer", "Section",
     "Complexity", "Loudness", "Intensity",
     "Pocket", "Push / Pull", "Swing", "Accents",
-    "Fill Mode", "Fill Amount", "Fill Complexity", "Fill Length", "Trigger Fill",
-    "Kick & Snare Pattern", "Timekeeper", "Timekeeper Pattern",
-    "Ghost Notes", "Dynamics", "Percussion", "Sticks / Brushes", "Brush Swirl", "Regenerate",
+    "Fill Mode", "Fill Complexity", "Fill Length", "Trigger Fill",
     "LiveLoop Toggle", "Arranger Toggle", "Follow Amount",
     "Mix: Main Gain", "Mix: Kick Gain", "Mix: Snare Gain", "Mix: Hi-Hat Gain",
     "Mix: Toms Gain", "Mix: Overheads Gain", "Mix: Room Gain", "Mix: Aux/Perc Gain",
-    "Mix: Delay Send", "Mix: Delay Feedback"
+    "Mix: Delay Send", "Mix: Delay Feedback",
+    "Fill Amount", "Kick & Snare Pattern", "Timekeeper", "Timekeeper Pattern",
+    "Ghost Notes", "Dynamics", "Percussion", "Sticks / Brushes", "Brush Swirl", "Regenerate"
 };
 
 struct MidiCcAction

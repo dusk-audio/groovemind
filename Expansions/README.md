@@ -51,7 +51,7 @@ played. Every key is optional; what is missing follows from the rest of the styl
 
 | Key | Range | Meaning |
 |---|---|---|
-| `kick_weights` | 16 or 12 values, 0..1 | How readily a kick lands on each step (1 = first choice, 0 = never) |
+| `kick_weights` | 16 or 12 values, 0..1 | How readily a kick lands on each step, compared with the others (1 = first choice, 0 = last) |
 | `sixteenths` | 0..1 | Kicks think in eighths (0) or in sixteenths (1) |
 | `busy_hats` | 0..1, above 1 = never | Complexity from which the hi-hat runs in sixteenths |
 | `open_hats` | 0..1, above 1 = never | Intensity from which the hi-hat stays open |
@@ -103,7 +103,7 @@ A style JSON can name a pool for itself: `"session": { "recorded_fills": "my-fil
 
 #### Where recorded fills come from
 
-- **GrooveMind Fills** (`Expansions/GrooveMind Fills.gmpak`, in the repository): 801 fills cut from the
+- **GrooveMind Fills** (`Expansions/GrooveMind Fills.gmpak`, in the repository): 901 fills cut from the
   647 fill performances of the Groove MIDI Dataset (CC-BY 4.0 — see `DATASETS.md` and
   `THIRD_PARTY_LICENSES.md`) by `tools/make_gmd_fills.py`. All built-in styles that are played with sticks
   use them: Rock, Pop, Funk, Soul, Jazz, Blues, Hip-Hop, R&B, Latin, Country and Punk. Electronic and the

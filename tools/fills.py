@@ -146,7 +146,8 @@ def cut_fills(notes, sections, bpm=120.0, min_notes=2, max_beats=4.0):
     For each end point the longest window is taken (up to `max_beats` and the length of the
     bar or half bar it ends in) that holds at least `min_notes` notes, whose first note is in
     the first quarter of the window and whose last sounds within a beat of its end: a fill gets
-    going at once and leads right up to its accent. Windows do not overlap. `notes` is [(beat, note, velocity)]; the result is pool entries
+    going at once and leads right up to its accent. Windows do not overlap, and the one on the
+    bar line goes first. `notes` is [(beat, note, velocity)]; the result is pool entries
     (make_fill) in the order they were played.
     """
     notes = sorted(notes)
@@ -157,7 +158,7 @@ def cut_fills(notes, sections, bpm=120.0, min_notes=2, max_beats=4.0):
 
     def take(end, max_len):
         """The best window ending at `end`: least lead-in before its first note, then longest."""
-        best = None  # (key, length, start, inside)
+        best = None  # (key, length, start, end, inside)
         for length in FILL_LENGTHS:
             if length > max_len + NANOS:
                 continue
@@ -175,22 +176,21 @@ def cut_fills(notes, sections, bpm=120.0, min_notes=2, max_beats=4.0):
                 continue        # nothing sounds in its last beat
             key = (round(first / length, 3), -length)
             if best is None or key < best[0]:
-                best = (key, length, start, inside)
+                best = (key, length, start, end, inside)
         return best
 
     for bar_start, bar_beats in bar_layout(sections, until):
         # The bar line is tried before the middle of the bar, so a full-bar fill is not cut in two.
-        for end, span in ((bar_start + bar_beats, bar_beats),
-                          (bar_start + 0.5 * bar_beats, 0.5 * bar_beats)):
-            if end <= cursor + NANOS or span < 0.5 - NANOS:
-                continue
-            best = take(end, min(max_beats, span))
+        # Where that leaves the first half alone, there may be another fill in it.
+        middle = bar_start + 0.5 * bar_beats
+        second = take(bar_start + bar_beats, min(max_beats, bar_beats))
+        first = take(middle, min(max_beats, 0.5 * bar_beats)) if second is None or second[2] >= middle - NANOS else None
+        for best in (first, second):
             if best is None:
                 continue
-            _key, length, start, inside = best
+            _key, length, start, end, inside = best
             fills.append(make_fill(length, [(b - start, n, v) for b, n, v in inside], bpm))
             cursor = end
-            break
     return fills
 
 

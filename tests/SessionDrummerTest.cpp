@@ -7,6 +7,7 @@
 #include "CycleTracker.hpp"
 #include "DrummerEngine.hpp"
 #include "MidiFileReader.hpp"
+#include "MiniJson.hpp"
 
 #include <algorithm>
 #include <array>
@@ -444,6 +445,10 @@ void testGhostNotesAndSnareSound()
         const auto bar = wanted(ctx, 0);
         check(contains(stepsOf(bar, piece), { 4, 12 }), "Snare sound is used for the backbeat");
     }
+    ctx.familyEnabled[3] = false;
+    const auto noToms = wanted(ctx, 0);
+    check(piecesOf(noToms, DrumFamily::Tom).empty() && contains(stepsOf(noToms, DrumPiece::Snare), { 4, 12 }),
+          "A tom cannot stand in for the snare while the toms are off");
 }
 
 void testDynamics()
@@ -1614,6 +1619,37 @@ void testCycleTurnsBackInsideABlock()
     check(whole, "Starting again starts without a cycle");
 }
 
+// A block longer than a sixteenth does not tell where in it the host turned back. The next turns do.
+void testCycleIsFoundWithLargeBlocks()
+{
+    struct Cycle { double from, to; };
+    for (const double bpm : { 97.3, 120.0, 168.0 })
+        for (const int blockSize : { 8192, 16384 })
+            for (const Cycle cycle : { Cycle{ 0.0, 16.0 }, Cycle{ 2.25, 8.5 }, Cycle{ 7.75, 11.75 }, Cycle{ 5.5, 9.0 } })
+            {
+                const double sample = bpm / (60.0 * Host::kRate), length = cycle.to - cycle.from;
+                CycleTracker tracker;
+                int turns = 0, wrong = 0, wrongLately = 0;
+                for (double passed = 0.0; turns < 60; passed += blockSize * sample)
+                {
+                    const double position = cycle.from + passed - std::floor(passed / length + 1.0e-9) * length;
+                    tracker.beginBlock(true, std::round(position * 960.0) / 960.0, blockSize, sample);
+                    const double turn    = (cycle.to - position) / sample; // samples to the end of the cycle
+                    const bool   crosses = turn < blockSize - 100.0;
+                    if (!crosses && turn < blockSize + 100.0)
+                        continue; // too close to call with positions rounded like that
+                    const int  frames = tracker.slice(0, blockSize).frames;
+                    const bool right  = crosses ? std::abs(frames - turn) < 100.0 : frames == blockSize;
+                    turns       += crosses ? 1 : 0;
+                    wrong       += right ? 0 : 1;
+                    wrongLately += right || turns < 40 ? 0 : 1;
+                }
+                check(wrong <= 8 && wrongLately == 0, "The cycle from " + std::to_string(cycle.from) + " to " + std::to_string(cycle.to) + " at "
+                      + std::to_string(bpm) + " BPM is found with blocks of " + std::to_string(blockSize) + ": " + std::to_string(wrong) + " and "
+                      + std::to_string(wrongLately) + " wrong");
+            }
+}
+
 void testNothingPlaysBeforeTheSong()
 {
     for (const bool session : { true, false })
@@ -1768,6 +1804,75 @@ void testSwirlNotesFollowTheSong()
     }
 }
 
+// Sweeps can overlap on the drum. As MIDI they share a pitch, so each has to end before the next begins.
+void testSweepsAreSeparateNotes()
+{
+    ComposedBar bar{};
+    bar.clear();
+    for (const double beat : { 0.0, 0.5, 0.5, 1.0 })
+    {
+        DrumEvent sweep{};
+        sweep.piece        = DrumPiece::BrushSweep;
+        sweep.beatPosition = sweep.playedBeat = beat;
+        sweep.velocity     = 0.5f;
+        sweep.lengthBeats  = 0.65f;
+        bar.add(sweep);
+    }
+    const auto smf = MidiFileWriter::buildSmfFromBars({ bar }, 120.0);
+    std::vector<PatternMidiEvent> events;
+    double end = 0.0;
+    check(MidiFileReader::parseBytes(smf.data(), smf.size(), events, end), "Sweeps export");
+    std::vector<double> off; // in beats
+    for (const auto& ev : events)
+        if (ev.isNoteOff())
+            off.push_back(2.0 * ev.timeSeconds);
+    const double expected[] = { 0.5, 1.0, 1.0, 1.63 };
+    check(off.size() == 4 && std::equal(off.begin(), off.end(), expected, [](double a, double b) { return std::abs(a - b) < 0.005; }),
+          "A sweep in a file ends where the next one begins, and the last one in its own time");
+
+    int sweeps = 0;
+    for (const char* style : { "brush_ballad", "brush_train" })
+        for (const int timekeeper : { 1, 4 })
+            for (const int blockSize : { 64, 1024, 8192 })
+            {
+                auto engine = std::make_unique<DrummerEngine>();
+                engine->setParameter(PARAM_STYLE, static_cast<float>(kStyles.findById(style)));
+                engine->setParameter(PARAM_TIMEKEEPER, static_cast<float>(timekeeper));
+                engine->setParameter(PARAM_COMPLEXITY, 0.9f);
+                for (const int step : { 4, 5, 6, 7 }) // half a beat long each
+                {
+                    EngineCommand cmd{};
+                    cmd.kind            = EngineCommandKind::UpsertLimbEdit;
+                    cmd.limbEdit.step   = static_cast<uint8_t>(step);
+                    cmd.limbEdit.limb   = Limb::LeftHand;
+                    cmd.limbEdit.piece  = DrumPiece::BrushSweep;
+                    cmd.limbEdit.addHit = true;
+                    engine->postCommand(cmd);
+                }
+                Host host(*engine, 180.0, blockSize);
+                std::array<int, 128> sounding{};
+                bool clean = true;
+                for (double position = 0.0; position < 64.0; position += host.blockBeats())
+                {
+                    host.block(true, position);
+                    for (size_t i = 0; i < host.midi.size(); ++i)
+                    {
+                        const auto& ev = host.midi[i];
+                        int& on = sounding[ev.data[1]];
+                        on += ev.isNoteOn() ? 1 : -1;
+                        clean  = clean && (on == 0 || on == 1);
+                        sweeps += ev.isNoteOn() && ev.data[1] == pieceToMidiNote(DrumPiece::BrushSweep) ? 1 : 0;
+                    }
+                }
+                host.block(false, 64.0);
+                for (size_t i = 0; i < host.midi.size(); ++i)
+                    sounding[host.midi[i].data[1]] += host.midi[i].isNoteOn() ? 1 : -1;
+                check(clean && std::count(sounding.begin(), sounding.end(), 0) == 128, std::string("Every note ends before the same drum sounds again: ") + style
+                      + ", timekeeper " + std::to_string(timekeeper) + ", blocks of " + std::to_string(blockSize));
+            }
+    check(sweeps > 12 * 16 * 3, "Sweeps are played: " + std::to_string(sweeps));
+}
+
 double loudness(const Host& host)
 {
     double sum = 0.0;
@@ -1796,6 +1901,27 @@ void testHeldSwirlNote()
     check(held > 1e-4 && later > 0.4 * held && later < 2.5 * held, "A held swirl goes on at the same level");
     engine->handleIncomingMidiNote(note, 0, 0);
     check(run(200) < 0.01 * held, "Letting go ends it");
+
+    // Let go and struck again within one block.
+    constexpr int kLarge = 8192;
+    auto twice = std::make_unique<DrummerEngine>();
+    Host large(*twice, 120.0, kLarge);
+    const auto level = [&](int from, int to) {
+        double sum = 0.0;
+        for (int n = from; n < to; ++n)
+            sum += static_cast<double>(large.left[BUS_MAIN][static_cast<size_t>(n)]) * static_cast<double>(large.left[BUS_MAIN][static_cast<size_t>(n)]);
+        return std::sqrt(sum / (to - from));
+    };
+    twice->handleIncomingMidiNote(note, 100, 0);
+    for (int n = 0; n < 6; ++n)
+        large.block(false, 0.0);
+    twice->handleIncomingMidiNote(note, 0, 1000);
+    twice->handleIncomingMidiNote(note, 100, 7000);
+    large.block(false, 0.0);
+    check(level(0, 1000) > 1e-4 && level(6000, 7000) < 0.2 * level(0, 1000), "There is a gap between two swirls in one block");
+    large.block(false, 0.0);
+    large.block(false, 0.0);
+    check(level(0, kLarge) > 1e-4, "... and the second one goes on");
 }
 
 // A step silenced in the Bar Editor takes the stirring brush off the head, in the part and in a loop.
@@ -1954,13 +2080,100 @@ void testStateRoundTrip()
     const auto begin = incomplete.find(",\"session\":{");
     const auto end   = incomplete.find('}', begin);
     check(begin != std::string::npos && end != std::string::npos, "State has a session object");
-    incomplete.erase(begin, end - begin + 1);
-    check(!restored->applyWorkstationStateJson(incomplete), "State without a session is refused");
+    incomplete.replace(begin, end - begin + 1, ",\"session\":7");
+    check(!restored->applyWorkstationStateJson(incomplete) && restored->manualPattern().bars == 4, "State with a damaged session is refused");
 
     auto broken = json;
     const auto mask = broken.find("\"manual_kick\":\"") + 15;
     broken[mask] = 'z';
     check(!restored->applyWorkstationStateJson(broken), "A damaged step mask is refused");
+}
+
+// What 0.2.0 saved has to mean the same today: hosts know parameters by index and symbol, and projects keep
+// the entries of menus and the targets of controllers as numbers.
+void testReleasedNumbersStay()
+{
+    static constexpr const char* kSymbols[] = {
+        "style", "drummer", "kit", "section", "complexity", "loudness", "energy", "groove", "push_pull", "swing",
+        "accent_amount", "fill_mode", "fill_intensity", "fill_length", "kick_enabled", "snare_enabled", "hihat_enabled",
+        "toms_enabled", "cymbals_enabled", "follow_enabled", "follow_amount", "follow_sensitivity", "arranger_enabled",
+        "liveloop_enabled", "dynamic_scaling", "accumulation", "main_gain_db", "delay_mix", "fill_trigger", "internal_play"
+    };
+    for (uint32_t i = 0; i < std::size(kSymbols); ++i)
+        check(std::string(kParamSpecs[i].symbol) == kSymbols[i], std::string("Released parameters keep their places: ") + kSymbols[i]);
+
+    const int beats[] = { 1, 2, 4, 8 };
+    for (int i = 0; i < 4; ++i)
+    {
+        check(fillLengthIndexToBeats(i) == beats[i], "Fill lengths keep their numbers");
+        check(stockKit(i).builtInTone == i, "Kits take the numbers of the tones they stand for");
+    }
+    check(fillLengthIndexToBeats(static_cast<int>(kParamSpecs[PARAM_FILL_LENGTH].def)) == 0, "Fills have no set length unless one is chosen");
+    check(std::set<int>(kStockKitsInOrder.begin(), kStockKitsInOrder.end()).size() == static_cast<size_t>(kNumKits), "Every kit is listed");
+
+    check(static_cast<int>(MidiControlTarget::FillComplexity) == 11 && static_cast<int>(MidiControlTarget::TriggerFill) == 13
+              && static_cast<int>(MidiControlTarget::LiveLoopToggle) == 14 && static_cast<int>(MidiControlTarget::FollowAmount) == 16
+              && static_cast<int>(MidiControlTarget::MixerDelayFeedback) == 26
+              && std::string(kMidiTargetNames[13]) == "Trigger Fill" && std::string(kMidiTargetNames[26]) == "Mix: Delay Feedback"
+              && std::string(kMidiTargetNames[static_cast<int>(MidiControlTarget::Regenerate)]) == "Regenerate", "Controller targets keep their numbers");
+}
+
+void testProjectsOfOtherVersions()
+{
+    auto engine = std::make_unique<DrummerEngine>();
+    Host host(*engine);
+    engine->setManualStep(false, 3, true);
+    press(*engine, PARAM_REGENERATE);
+    engine->midiMap().assign(20, MidiControlTarget::Regenerate);
+    engine->midiMap().assign(21, MidiControlTarget::TriggerFill);
+    for (const int length : { 0, 4 })
+    {
+        EngineCommand part{};
+        part.kind = EngineCommandKind::AddArrangerPart;
+        part.songPart.transitionFill      = true;
+        part.songPart.transitionFillBeats = length;
+        engine->postCommand(part);
+    }
+    host.block(false, 0.0);
+    const auto json = engine->serializeWorkstationStateJson();
+    const auto partsOf = [](const DrummerEngine& e) {
+        std::vector<int> lengths;
+        const auto arranger = e.getArrangerSnapshot();
+        for (int i = std::max(0, arranger.partCount() - 2); i < arranger.partCount(); ++i)
+            lengths.push_back(arranger.part(i).transitionFillBeats);
+        return lengths;
+    };
+
+    // 0.2.0 refuses a whole project for one number it does not know.
+    JsonValue root;
+    check(MiniJsonParser::parse(json, root), "State is JSON");
+    for (const auto& cc : root.get("midi_map").asArray())
+        check(cc.get("t").asInt(99) < 27, "0.2.0 knows the targets it is told of");
+    for (const auto& part : root.get("arranger").get("parts").asArray())
+        check(part.get("tfb").asInt(0) >= 1, "0.2.0 is given a length for every fill");
+
+    auto restored = std::make_unique<DrummerEngine>();
+    check(restored->applyWorkstationStateJson(json) && restored->serializeWorkstationStateJson() == json, "This version has it all");
+    check(partsOf(*restored) == std::vector<int>{ 0, 4 } && restored->midiMap().targetForCc(20) == MidiControlTarget::Regenerate, "... automatic lengths and new targets included");
+
+    // The same project as 0.2.0 would have saved it.
+    auto old = json;
+    const auto cut = [&](const std::string& from, char to) {
+        const auto begin = old.find(from);
+        check(begin != std::string::npos, "State has " + from);
+        if (begin != std::string::npos)
+            old.erase(begin, old.find(to, begin) - begin + 1);
+    };
+    cut(",\"session\":{", '}');
+    cut(",\"midi_map_more\":[", ']');
+    cut(",\"tfa\":tru", 'e');
+    auto opened = std::make_unique<DrummerEngine>();
+    opened->setManualStep(true, 7, true);
+    check(opened->applyWorkstationStateJson(old), "A project of 0.2.0 opens");
+    const auto manual = opened->manualPattern();
+    check(partsOf(*opened) == std::vector<int>{ 1, 4 } && opened->midiMap().targetForCc(21) == MidiControlTarget::TriggerFill
+              && manual.kick == 0u && manual.snare == 0u && fillSeeds(*opened) == fillSeeds(*std::make_unique<DrummerEngine>()),
+          "... with its arrangement and controllers, and the first take of the session player");
 }
 
 void testHumanizeIsAParameter()
@@ -2223,6 +2436,31 @@ void testRecordedFillPools()
     }
     check(same, "Pools add up to the same fills in any order");
 
+    // ... even if two of them only differ in the middle.
+    const PoolPack snare(playedFill(1, 120, "[0, 38, 100, 0.25, 38, 50, 0.5, 38, 60]"));
+    const RecordedFillPool onSnare = snare.pool();
+    const PoolPack tom(playedFill(1, 120, "[0, 38, 100, 0.25, 45, 50, 0.5, 38, 60]"));
+    RecordedFillPool one = onSnare, two = tom.pool();
+    one.add(tom.pool());
+    two.add(onSnare);
+    check(one.fills.size() == 2 && two.fills.size() == 2
+              && one.notes[one.fills[0].firstNote + 1].piece == two.notes[two.fills[0].firstNote + 1].piece, "Fills that are nearly the same have their order, too");
+
+    const RecordedFillPool early = PoolPack(playedFill(1, 120, "[-0.5, 36, 127, 0, 38, 100, 0.5, 38, 90]")).pool();
+    check(early.fills.size() == 1 && early.notes.size() == 2 && early.notes[0].piece == DrumPiece::Snare && early.fills[0].loudest < 0.8f,
+          "Nothing is played before a fill begins");
+
+    // The audio thread looks through a pool, so there is an end to it.
+    std::string many = playedFill(1, 120, "[0, 38, 100]"), endless = "[0, 38, 100";
+    for (size_t i = 0; i < RecordedFillPool::kMaxFills; ++i)
+        many += "," + playedFill(1, 120, "[0, 38, 100]");
+    for (uint32_t i = 0; i < RecordedFill::kMaxNotes; ++i)
+        endless += ", 0.5, 38, 90";
+    RecordedFillPool full = PoolPack(many).pool();
+    full.add(onSnare);
+    check(full.fills.size() == RecordedFillPool::kMaxFills && full.notes.size() == full.fills.size(), "A pool takes so many fills and no more");
+    check(PoolPack(playedFill(1, 120, (endless + "]").c_str())).pool().fills.empty(), "Nobody plays that many notes in a fill");
+
     for (const char* name : { "", ".hidden", "../pool.json", "/etc/passwd", "a\\b.json", "c:pool.json" })
         check(fillPoolPath(pack.dir, name).empty(), std::string("A pool is a file of the pack's fills folder: ") + name);
 }
@@ -2376,7 +2614,7 @@ void testGmdFillsPack()
     StyleLibrary styles;
     DrummerLibrary drummers;
     ExpansionManager packs;
-    check(packs.loadMiniPak(pack, styles, drummers) && packs.loadedPaks().front().fillsAdded == 801, "The pack has its 801 fills");
+    check(packs.loadMiniPak(pack, styles, drummers) && packs.loadedPaks().front().fillsAdded == 901, "The pack has its 901 fills");
     check(styles.count() == kStyles.count(), "... and no styles of its own");
 
     for (int s = 0; s < styles.count(); ++s)
@@ -2513,15 +2751,19 @@ int main()
     testEveryHitPlaysOnce();
     testDownbeatsSurviveRounding();
     testCycleTurnsBackInsideABlock();
+    testCycleIsFoundWithLargeBlocks();
     testNothingPlaysBeforeTheSong();
     testPositionStandsStill();
     testStoppedPlayheadChoosesTheBar();
     testSwirlNotesFollowTheSong();
+    testSweepsAreSeparateNotes();
     testHeldSwirlNote();
     testSilencedStepsLiftTheBrush();
     testWhoPlaysWithBrushes();
     testSwirlLengthsAreKept();
     testStateRoundTrip();
+    testReleasedNumbersStay();
+    testProjectsOfOtherVersions();
     testHumanizeIsAParameter();
     testPackChoicesSurviveReopening();
     testParameterTable();

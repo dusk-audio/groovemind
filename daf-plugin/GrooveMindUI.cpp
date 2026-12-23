@@ -265,6 +265,8 @@ protected:
         s_ = std::clamp(std::min(winW / kDesignW, winH / kDesignH), 0.5f, kMaxScale);
         w_.begin(s_, ImVec2(std::floor((winW - kDesignW * s_) * 0.5f), std::floor((winH - kDesignH * s_) * 0.5f)), this, !showSupporters_);
 
+        releaseTriggers();
+
         DrummerEngine* eng = getEngine();
         EngineTelemetrySnapshot tel{};
         SfzSamplerTelemetry sfzTel{};
@@ -272,11 +274,11 @@ protected:
         {
             tel    = eng->getTelemetry();
             sfzTel = eng->sampler().getTelemetry();
-            if (sfzTel.lastError != lastSfzError_)
+            if (sfzTel.failedLoads != failedLoads_)
             {
-                lastSfzError_ = sfzTel.lastError;
-                if (!lastSfzError_.empty())
-                    say("Could not load the kit: " + lastSfzError_);
+                failedLoads_ = sfzTel.failedLoads;
+                if (!sfzTel.lastError.empty())
+                    say("Could not load the kit: " + sfzTel.lastError);
             }
         }
 
@@ -565,6 +567,33 @@ private:
         }
     }
 
+    // --- Triggers --------------------------------------------------------------------------------
+    // They go through the host, so that it can record them. Many hosts hand on only the last value of
+    // a block, so a trigger is let go a moment after it was pressed.
+    void press(uint32_t trigger)
+    {
+        if (values_[trigger] >= 0.5f)
+            release(trigger);
+        beginEdit(trigger);
+        setParam(trigger, 1.0f);
+        pressedAt_ = ImGui::GetTime();
+    }
+
+    void release(uint32_t trigger)
+    {
+        setParam(trigger, 0.0f);
+        endEdit(trigger);
+    }
+
+    void releaseTriggers()
+    {
+        if (ImGui::GetTime() - pressedAt_ < 0.1)
+            return;
+        for (const uint32_t trigger : { PARAM_FILL_TRIGGER, PARAM_REGENERATE })
+            if (values_[trigger] >= 0.5f)
+                release(trigger);
+    }
+
     // --- Lists -----------------------------------------------------------------------------------
     // Opens a list right below (or beside) the control that asked for it.
     void openList(const char* id, float x, float y)
@@ -633,10 +662,7 @@ private:
         w_.tip("Listen to the drummer without starting your project.");
 
         if (w_.button("##Fill", 186.0f, 10.0f, 236.0f, 42.0f, "Fill", Icon::None, tel.inFill))
-        {
-            setParam(PARAM_FILL_TRIGGER, 1.0f);
-            setParam(PARAM_FILL_TRIGGER, 0.0f);
-        }
+            press(PARAM_FILL_TRIGGER);
         w_.tip("Play a fill right now.");
 
         char position[64];
@@ -686,7 +712,7 @@ private:
             textCol(kColLabel, "The sampled kits are not installed.\nA simple built-in kit plays instead.");
             listGap();
         }
-        for (int i = 0; i < kNumKits; ++i)
+        for (const int i : kStockKitsInOrder)
         {
             const auto& kit = stockKit(i);
             if (ImGui::Selectable(kit.name, !usersKit && i == chosen))
@@ -1228,7 +1254,7 @@ private:
 
         w_.beginDisabled(!on(PARAM_SESSION_MODE));
         if (w_.button("##Regenerate", x0, 554.0f, x1, kBottom, "Regenerate", Icon::Refresh, false, 18.0f))
-            eng.regenerate();
+            press(PARAM_REGENERATE);
         w_.tip("Play another take of the same part. Close the lock next to Fill amount to keep the fills.");
         w_.endDisabled();
     }
@@ -1415,7 +1441,7 @@ private:
 
         // Fills
         static constexpr const char* kWhen[]    = { "Automatic", "When asked", "Never" };
-        static constexpr const char* kLengths[] = { "Auto", "1 beat", "2 beats", "1 bar", "2 bars" };
+        static constexpr const char* kLengths[] = { "1 beat", "2 beats", "1 bar", "2 bars", "Auto" };
         w_.title(x2 + pad, y1 + 10.0f, 17.0f, kColAmber, "Fills");
         drawChoiceRow("##FillMode", "Play them", PARAM_FILL_MODE, x2 + pad, y1 + 44.0f, rowW,
                       "When asked: only the Fill button, the song and MIDI start a fill.", kWhen);
@@ -1524,7 +1550,10 @@ private:
             if (manualOn)
                 return;
             if (manual.kick == 0 && manual.snare == 0) // go on from what is playing instead of from silence
+            {
                 copyBarToManual(eng, shown);
+                manualPage_ = 0; // the only one now
+            }
             choose(PARAM_MANUAL_PATTERN, 1);
         };
 
@@ -1611,15 +1640,15 @@ private:
             ImGui::PushID(snare ? "##SnareSteps" : "##KickSteps");
             for (int st = 0; st < steps; ++st)
             {
-                const int  slot = manualPage_ * ManualPattern::kSlotsPerBar + (st / perBeat) * 4 + st % perBeat;
-                const bool set  = manualOn && (((snare ? manual.snare : manual.kick) >> slot) & 1u) != 0u;
+                const auto slot = [&] { return manualPage_ * ManualPattern::kSlotsPerBar + (st / perBeat) * 4 + st % perBeat; };
+                const bool set  = manualOn && (((snare ? manual.snare : manual.kick) >> slot()) & 1u) != 0u;
                 const float level = manualOn ? (set ? 1.0f : 0.0f) : played.level[static_cast<size_t>(st)];
                 cell(st, y, y + tall);
                 ImGui::PushID(st);
                 if (w_.hit("##Step", xOf(st), y, xOf(st) + stepW - 3.0f, y + tall))
                 {
                     start();
-                    eng.setManualStep(snare, slot, level <= 0.0f);
+                    eng.setManualStep(snare, slot(), level <= 0.0f);
                 }
                 const bool hot = ImGui::IsItemHovered();
                 ImGui::PopID();
@@ -2015,9 +2044,10 @@ private:
         };
         changed |= ImGui::Checkbox("Fill into the next part", &part.transitionFill);
         ImGui::BeginDisabled(!part.transitionFill);
-        int length = 0;
-        while (length + 1 < kNumFillLengths && kFillLengthBeats[length] < part.transitionFillBeats)
-            ++length;
+        int length = kNumFillLengths - 1; // Auto, and before it the longest fill there is
+        if (part.transitionFillBeats > 0)
+            for (length = 0; length + 2 < kNumFillLengths && kFillLengthBeats[length] < part.transitionFillBeats;)
+                ++length;
         ImGui::SetNextItemWidth(half);
         if (beginCombo("##PartFillLength", kFillLengthNames[length]))
         {
@@ -2526,7 +2556,8 @@ private:
     bool                           openFallbackSfzModal_ = false;
     std::string                    message_;
     std::chrono::steady_clock::time_point messageTime_{};
-    std::string                    lastSfzError_;
+    uint32_t                       failedLoads_        = 0;   // of kits, as far as they were reported
+    double                         pressedAt_          = 0.0; // when a trigger was, see press()
 
     duskdaf::SupportersOverlay     supportersOverlay_;
     bool                           showSupporters_ = false;

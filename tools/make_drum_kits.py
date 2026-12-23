@@ -279,6 +279,8 @@ def velocities(layers, reach):
     split = [int(np.clip(round(127 * 10 ** ((a + b) / 2 / (20 * power))), 2, 126)) for a, b in zip(layers[:-1], layers[1:])]
     for i in range(1, len(split)):
         split[i] = max(split[i], split[i - 1] + 1)
+    for i in range(len(split)):                      # and room for the layers above
+        split[i] = min(split[i], 127 - len(split) + i)
     return [0] + split + [127]
 
 
@@ -352,7 +354,10 @@ def main():
         if not os.path.exists(note_of(k, d)):
             return False
         with open(note_of(k, d)) as f:
-            return json.load(f).get("stamp") == stamp(k, d)
+            made = json.load(f)
+        # The samples are elsewhere than the notes on them, and may have been deleted or moved since.
+        return made.get("stamp") == stamp(k, d) and all(
+            os.path.isfile(os.path.join(out, "Samples", region[4])) for region in made["regions"])
 
     jobs = [(root, out, k, d) for k, drums in wanted.items() for d in drums if not fresh(k, d)]
     with ProcessPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:

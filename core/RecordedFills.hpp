@@ -29,7 +29,8 @@ struct RecordedNote
 
 struct RecordedFill
 {
-    static constexpr float kMaxBeats = 4.0f; // a fill is planned within one bar
+    static constexpr float    kMaxBeats = 4.0f; // a fill is planned within one bar
+    static constexpr uint32_t kMaxNotes = 256;
 
     float beats = 1.0f;   // it ends on the accent, so it starts this much earlier
     float bpm   = 120.0f; // recorded at
@@ -52,13 +53,17 @@ bool readRecordedFill(const JsonValue& item, RecordedFill& fill, std::vector<Rec
 
 struct RecordedFillPool
 {
+    // The audio thread looks through all of them. What comes after that many is left out.
+    static constexpr size_t kMaxFills = 2048;
+
     std::vector<RecordedFill> fills;
     std::vector<RecordedNote> notes; // of all fills, each fill's in playing order
 
     // Read a pack's fills/<pool>.json (non-RT). Entries that make no sense are left out.
     bool load(const std::filesystem::path& file, std::string* errorOut = nullptr);
 
-    // Take in the fills of `other` as well. In which order pools come together makes no difference.
+    // Take in the fills of `other` as well. In which order pools come together makes no difference,
+    // as long as there is room for all.
     void add(const RecordedFillPool& other);
 
 private:

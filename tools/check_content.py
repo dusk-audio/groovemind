@@ -17,9 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 OUR_PACK = "Expansions/GrooveMind Fills.gmpak/"
+PACKS = "Expansions/*.gmpak/*"
 # (pattern, why). A pattern without "/" is matched against the name of the file, in any case.
 KEPT_OUT = (
-    ("Expansions/*.gmpak/*", "a pack that is not GrooveMind's own to give away, or can be rebuilt"),
+    (PACKS, "a pack that is not GrooveMind's own to give away, or can be rebuilt"),
     ("Expansions/*.gmpak.build/*", "build output"),
     ("*.exs", "sampler instrument of another product"),
     ("*.nki", "sampler instrument of another product"),
@@ -39,10 +40,12 @@ def git(*args):
 
 def offence(path):
     """Why git must not hold `path`, or None."""
-    if path.startswith(OUR_PACK):
-        return None
     name = path.rsplit("/", 1)[-1].lower()
-    return next((why for pattern, why in KEPT_OUT if fnmatch.fnmatchcase(path if "/" in pattern else name, pattern)), None)
+    for pattern, why in KEPT_OUT:
+        if fnmatch.fnmatchcase(path if "/" in pattern else name, pattern) \
+                and not (pattern == PACKS and path.startswith(OUR_PACK)):
+            return why
+    return None
 
 
 def main(argv=None):
@@ -58,8 +61,11 @@ def main(argv=None):
         if args.history is None:
             paths = [p for p in git("ls-files", "-z").split("\0") if p]
         else:
-            lines = git("rev-list", "--objects", *(args.history or ["--all"])).splitlines()
-            paths = sorted({line.partition(" ")[2] for line in lines} - {""})
+            # Commit by commit: `rev-list --objects` names a file only once, however often it was renamed.
+            # -m shows what a merge changed against each parent.
+            names = git("log", "-z", "--format=", "--name-only", "--no-renames", "-m", "--root",
+                        *(args.history or ["--all"]), "--").split("\0")
+            paths = sorted({name.strip("\n") for name in names} - {""})
     except subprocess.CalledProcessError as exc:
         print("content policy: %s" % exc.stderr.decode("utf-8", "replace").strip())
         return 2

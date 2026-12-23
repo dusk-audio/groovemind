@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <thread>
 
 namespace groovemind
 {
@@ -81,8 +82,9 @@ void DrummerEngine::reset() noexcept
 
     for (auto& p : pendingNoteOffs_)
         p.active = false;
-    heldSwirl_ = HeldSwirl{};
-    idleBeat_  = 0.0;
+    heldSwirl_       = HeldSwirl{};
+    endedSwirlCount_ = 0;
+    idleBeat_        = 0.0;
     for (auto& e : pieceEnergy_)
         e.store(0.0f, std::memory_order_relaxed);
     for (auto& l : limbEnergy_)
@@ -155,7 +157,7 @@ void DrummerEngine::setParameter(uint32_t index, float value) noexcept
     if (overrideCleared
         || (index != PARAM_MAIN_GAIN_DB && index != PARAM_DELAY_MIX
             && index != PARAM_DYNAMIC_SCALING && index != PARAM_ACCUMULATION
-            && index != PARAM_INTERNAL_PLAY && std::abs(snapped - prev) > 1e-4f))
+            && index != PARAM_INTERNAL_PLAY && !isRetiredParam(index) && std::abs(snapped - prev) > 1e-4f))
     {
         barDirty_ = true;
     }
@@ -225,12 +227,15 @@ void DrummerEngine::handleIncomingMidiNote(uint8_t note, uint8_t velocity, int d
     {
         if (velocity == 0)
         {
-            if (heldSwirl_.held)
+            if (heldSwirl_.held && endedSwirlCount_ < static_cast<int>(endedSwirls_.size()))
+            {
                 heldSwirl_.to = delaySamples;
-            heldSwirl_.held = false;
+                endedSwirls_[static_cast<size_t>(endedSwirlCount_++)] = heldSwirl_;
+            }
+            heldSwirl_ = HeldSwirl{};
             return;
         }
-        if (!heldSwirl_.held && heldSwirl_.to < 0)
+        if (!heldSwirl_.held)
             heldSwirl_.from = delaySamples;
         heldSwirl_.held  = true;
         heldSwirl_.level = normVel;
@@ -725,7 +730,8 @@ SessionRegionPlan DrummerEngine::getSessionRegionPlan(int barIndex) const noexce
             plan.feel         = SessionDrummer::resolveTempoFeel(ctx, style);
             plan.timekeeper   = SessionDrummer::resolveTimekeeper(ctx, style, drummers_.get(ctx.drummerIndex));
             plan.brushes      = ctx.session.brushes;
-            plan.followed     = followTrack(ctx, style, drummers_.get(ctx.drummerIndex), plan.firstBar, plan.bars);
+            plan.followed     = followTrack(ctx, style, drummers_.get(ctx.drummerIndex), plan.firstBar, plan.bars,
+                                            plan.feel == TempoFeel::HalfTime ? 2 : 1);
         }
     }
     return plan;
@@ -962,9 +968,25 @@ DrummerEngine::RestoredRtState DrummerEngine::readRtState() const noexcept
     return state;
 }
 
+template <typename Restore>
+void DrummerEngine::rewriteHeard(Restore&& restore) noexcept
+{
+    // Announce, then look whether the audio thread is at it. It does the same the other way round and
+    // gives way, so this waits for the rest of one block at most.
+    std::lock_guard<std::mutex> lock(heardMutex_);
+    rewritingHeard_.store(true);
+    while (listening_.load())
+        std::this_thread::yield();
+    heard_.forget();
+    restore();
+    dropListened_.store(true); // what the listener has not filed yet belongs to what is gone
+    rewritingHeard_.store(false);
+    barDirty_ = true;
+}
+
 void DrummerEngine::forgetTrack() noexcept
 {
-    heard_.forget();
+    rewriteHeard([] {});
 }
 
 ComposedBar DrummerEngine::getDisplayBarSnapshot() const noexcept
@@ -1008,29 +1030,20 @@ void DrummerEngine::processBlock(const float* audioInL,
 
     // 1. The track to follow, on the side chain. What it plays belongs to a bar of the song, so
     //    only the host's transport counts.
-    if (hostPlaying && audioInL != nullptr && getParameter(PARAM_FOLLOW_ENABLED) >= 0.5f)
-        listener_.listen(audioInL, audioInR != nullptr ? audioInR : audioInL, numSamples, hostPpqPosition,
-                         bpm / (60.0 * sampleRate_), heard_);
-    else
-        listener_.rest(heard_);
-
-    // 2. Pending MIDI note-offs (keeps DAW MIDI monitor/samplers cleanly closed).
-    for (auto& off : pendingNoteOffs_)
+    listening_.store(true);
+    if (!rewritingHeard_.load()) // see rewriteHeard()
     {
-        if (!off.active || off.onBeat)
-            continue;
-        if (off.samplesRemaining < numSamples)
-        {
-            midiOut.addNoteOff(10, off.note, std::max(0, off.samplesRemaining));
-            off.active = false;
-        }
+        if (dropListened_.exchange(false))
+            listener_.reset();
+        if (hostPlaying && audioInL != nullptr && getParameter(PARAM_FOLLOW_ENABLED) >= 0.5f)
+            listener_.listen(audioInL, audioInR != nullptr ? audioInR : audioInL, numSamples, hostPpqPosition,
+                             bpm / (60.0 * sampleRate_), heard_);
         else
-        {
-            off.samplesRemaining -= numSamples;
-        }
+            listener_.rest(heard_);
     }
+    listening_.store(false);
 
-    // 3. Transport selection: host transport wins when playing; otherwise Preview Play toggle.
+    // 2. Transport selection: host transport wins when playing; otherwise Preview Play toggle.
     const bool internalPlay = getParameter(PARAM_INTERNAL_PLAY) >= 0.5f;
     const bool isPlaying    = hostPlaying || internalPlay;
 
@@ -1114,12 +1127,17 @@ void DrummerEngine::processBlock(const float* audioInL,
         };
         for (auto& off : pendingNoteOffs_)
         {
-            if (off.active && off.onBeat && (jumped || off.beat < endPpq))
+            if (off.active && off.onBeat && jumped)
             {
-                midiOut.addNoteOff(10, off.note, jumped ? 0 : sampleAt(off.beat));
+                midiOut.addNoteOff(10, off.note, 0);
                 off.active = false;
             }
         }
+        // Where a note ends in this block, or `latest` if it goes on beyond that.
+        auto endOf = [&](const PendingNoteOff& off, int latest) noexcept {
+            const int end = !off.onBeat ? off.samplesRemaining : off.beat < endPpq ? sampleAt(off.beat) : numSamples;
+            return std::clamp(end, 0, latest);
+        };
 
         const double barLen  = 4.0;
         const double songPos = std::max(0.0, jumped ? playFrom + beatsPerSample : playFrom);
@@ -1155,34 +1173,32 @@ void DrummerEngine::processBlock(const float* audioInL,
                 {
                     const int sampleOffset = sampleAt(absBeat);
 
-                    // Emit MIDI note-on (channel 10) + sample-accurate note-off
-                    // (emitting inside the current block when it fits, otherwise
-                    // carrying only the remaining samples into the next block).
+                    // Emit MIDI note-on (channel 10). Its note-off follows below, or here if the same
+                    // drum sounds again first: whoever plays the MIDI knows the two only by their
+                    // pitch, and the end of the first would cut off the second.
                     const uint8_t midiNote = pieceToMidiNote(ev.piece, keymap);
                     const uint8_t midiVel = static_cast<uint8_t>(std::clamp(
                         static_cast<int>(std::lround(ev.velocity * 127.0f)), 1, 127));
+                    PendingNoteOff* free = nullptr;
+                    for (auto& slot : pendingNoteOffs_)
+                    {
+                        if (slot.active && slot.note == midiNote)
+                        {
+                            midiOut.addNoteOff(10, midiNote, endOf(slot, sampleOffset));
+                            slot.active = false;
+                        }
+                        if (!slot.active && free == nullptr)
+                            free = &slot;
+                    }
                     midiOut.addNoteOn(10, midiNote, midiVel, sampleOffset);
 
-                    PendingNoteOff off{};
-                    off.active           = true;
-                    off.note             = midiNote;
-                    off.onBeat           = ev.lengthBeats > 0.0f;
-                    off.beat             = std::max(absEnd - kNoteGapBeats, absBeat + 0.5 * ev.lengthBeats);
-                    off.samplesRemaining = sampleOffset + noteDurSamples - numSamples;
-                    if (off.onBeat ? off.beat < endPpq : off.samplesRemaining < 0)
+                    if (free != nullptr) // there are more slots than drums
                     {
-                        midiOut.addNoteOff(10, midiNote, off.onBeat ? sampleAt(off.beat) : sampleOffset + noteDurSamples);
-                    }
-                    else
-                    {
-                        for (auto& slot : pendingNoteOffs_)
-                        {
-                            if (!slot.active)
-                            {
-                                slot = off;
-                                break;
-                            }
-                        }
+                        free->active           = true;
+                        free->note             = midiNote;
+                        free->onBeat           = ev.lengthBeats > 0.0f;
+                        free->beat             = std::max(absEnd - kNoteGapBeats, absBeat + 0.5 * ev.lengthBeats);
+                        free->samplesRemaining = sampleOffset + noteDurSamples;
                     }
 
                     // Trigger built-in SFZ / 4x-RR Drum Sampler directly with limb info! A swirl
@@ -1197,6 +1213,19 @@ void DrummerEngine::processBlock(const float* audioInL,
                         raise(limbEnergy_[static_cast<size_t>(ev.limb)], ev.velocity);
                 }
             }
+        }
+
+        // Notes that end in this block (keeps DAW MIDI monitor/samplers cleanly closed).
+        for (auto& off : pendingNoteOffs_)
+        {
+            if (!off.active)
+                continue;
+            if (const int end = endOf(off, numSamples); end < numSamples)
+            {
+                midiOut.addNoteOff(10, off.note, end);
+                off.active = false;
+            }
+            off.samplesRemaining -= numSamples;
         }
 
         telBar_.store(firstBar, std::memory_order_relaxed);
@@ -1235,19 +1264,23 @@ void DrummerEngine::processBlock(const float* audioInL,
     }
     wasPlaying_ = isPlaying;
 
-    if (heldSwirl_.held || heldSwirl_.to >= 0)
-    {
-        SwirlSpan span{ swirlBeat - 1.0, swirlBeat + blockBeats + 1.0, heldSwirl_.level };
-        if (heldSwirl_.from >= 0)
-            span.from = swirlBeat + heldSwirl_.from * beatsPerSample;
-        if (!heldSwirl_.held)
-            span.to = swirlBeat + heldSwirl_.to * beatsPerSample;
+    const auto addSwirl = [&](const HeldSwirl& swirl) noexcept {
+        SwirlSpan span{ swirlBeat - 1.0, swirlBeat + blockBeats + 1.0, swirl.level };
+        if (swirl.from >= 0)
+            span.from = swirlBeat + swirl.from * beatsPerSample;
+        if (swirl.to >= 0)
+            span.to = swirlBeat + swirl.to * beatsPerSample;
         if (swirlCount < static_cast<int>(swirls.size()))
             swirls[static_cast<size_t>(swirlCount++)] = span;
-        heldSwirl_.from = heldSwirl_.to = -1;
-    }
+    };
+    for (int i = 0; i < endedSwirlCount_; ++i)
+        addSwirl(endedSwirls_[static_cast<size_t>(i)]);
+    endedSwirlCount_ = 0;
+    if (heldSwirl_.held)
+        addSwirl(heldSwirl_);
+    heldSwirl_.from = -1;
 
-    // 4. Decay 3D kit piece & limb visual strike telemetry smoothly.
+    // 3. Decay 3D kit piece & limb visual strike telemetry smoothly.
     const float visDecay = std::exp(-static_cast<float>(numSamples) / (0.14f * static_cast<float>(sampleRate_)));
     for (auto& e : pieceEnergy_)
         e.store(e.load(std::memory_order_relaxed) * visDecay, std::memory_order_relaxed);
@@ -1264,7 +1297,7 @@ void DrummerEngine::processBlock(const float* audioInL,
     const double turns = swirlBeat / swirlTurnBeats(bpm);
     telSwirlTurn_.store(static_cast<float>(turns - std::floor(turns)), std::memory_order_relaxed);
 
-    // 5. Render SFZ / Fallback Sampler into 8 stereo scratch buses -> 8-Bus DrumMixer -> 16 plugin outputs!
+    // 4. Render SFZ / Fallback Sampler into 8 stereo scratch buses -> 8-Bus DrumMixer -> 16 plugin outputs!
     //    If host delivers a larger block than prepare(), chunk cleanly so scratch never overflows.
     int rendered = 0;
     while (rendered < numSamples)
@@ -1640,7 +1673,8 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
             << ",\"c\":" << p.complexityOverride
             << ",\"l\":" << p.loudnessOverride
             << ",\"tf\":" << (p.transitionFill ? "true" : "false")
-            << ",\"tfb\":" << p.transitionFillBeats
+            << ",\"tfb\":" << std::max(1, p.transitionFillBeats) // 0.2.0 knows no automatic length
+            << (p.transitionFillBeats == 0 ? ",\"tfa\":true" : "")
             << ",\"tfi\":" << p.transitionIntensity
             << ",\"rfe\":" << p.repetitionFillEvery
             << ",\"rfb\":" << p.repetitionFillBeats
@@ -1737,17 +1771,23 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
         << ",\"pp\":" << ds.pingPong << "}}";
 
     // 128-CC MIDI Controller Map
+    // Targets that 0.2.0 does not know go into a list of their own, which it passes over: it can still
+    // open the project then.
+    auto writeCcs = [&](int from, int to) {
+        bool first = true;
+        for (int cc = 0; cc < 128; ++cc)
+        {
+            const int tgt = static_cast<int>(midiMap_.targetForCc(static_cast<uint8_t>(cc)));
+            if (tgt < from || tgt >= to)
+                continue;
+            oss << (first ? "" : ",") << "{\"cc\":" << cc << ",\"t\":" << tgt << "}";
+            first = false;
+        }
+    };
     oss << ",\"midi_map\":[";
-    bool firstCc = true;
-    for (int cc = 0; cc < 128; ++cc)
-    {
-        const auto tgt = midiMap_.targetForCc(static_cast<uint8_t>(cc));
-        if (tgt == MidiControlTarget::None)
-            continue;
-        if (!firstCc) oss << ',';
-        firstCc = false;
-        oss << "{\"cc\":" << cc << ",\"t\":" << static_cast<int>(tgt) << "}";
-    }
+    writeCcs(0, kNumFirstMidiTargets);
+    oss << "],\"midi_map_more\":[";
+    writeCcs(kNumFirstMidiTargets, kNumMidiTargets);
     oss << "]}";
 
     return oss.str();
@@ -1819,11 +1859,12 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
         }
     }
 
-    // Session player
+    // Session player. 0.2.0 had none: its projects begin with the first take.
     int tmpGrooveSeed = 1, tmpFillSeed = 1;
     ManualPattern tmpManual{};
-    if (!root.has("session") || !root.get("session").isObject()) return false;
+    if (root.has("session"))
     {
+        if (!root.get("session").isObject()) return false;
         const auto& so = root.get("session");
         if (!readStrictInt(so, "groove_seed", 0, 0x7FFFFFFF, tmpGrooveSeed)
             || !readStrictInt(so, "fill_seed",   0, 0x7FFFFFFF, tmpFillSeed)
@@ -1878,12 +1919,16 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
                 || !readStrictFloat(pa[i], "c",   -1.0f, 1.0f, p.complexityOverride)
                 || !readStrictFloat(pa[i], "l",   -1.0f, 1.0f, p.loudnessOverride)
                 || !readStrictBool(pa[i],  "tf",  p.transitionFill)
-                || !readStrictInt(pa[i],   "tfb", 0, 8,      p.transitionFillBeats)
+                || !readStrictInt(pa[i],   "tfb", 1, 8,      p.transitionFillBeats)
                 || !readStrictFloat(pa[i], "tfi", 0.0f, 1.0f, p.transitionIntensity)
                 || !readStrictInt(pa[i],   "rfe", 0, 16,     p.repetitionFillEvery)
                 || !readStrictInt(pa[i],   "rfb", 1, 4,      p.repetitionFillBeats)
                 || !readStrictFloat(pa[i], "rfi", 0.0f, 1.0f, p.repetitionIntensity))
                 return false;
+            bool autoLength = false;
+            if (pa[i].has("tfa") && !readStrictBool(pa[i], "tfa", autoLength)) return false;
+            if (autoLength)
+                p.transitionFillBeats = 0;
             if (i == 0)
                 freshArr.part(0) = p;
             else if (!freshArr.addPart(p))
@@ -2027,9 +2072,12 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
     // MIDI Controller Map
     std::array<int16_t, 128> tmpCcMap{};
     tmpCcMap.fill(static_cast<int16_t>(MidiControlTarget::None));
-    if (!root.has("midi_map") || !root.get("midi_map").isArray()) return false;
+    if (!root.has("midi_map")) return false;
+    for (const char* list : { "midi_map", "midi_map_more" })
     {
-        const auto& ma = root.get("midi_map").asArray();
+        if (!root.has(list)) continue;
+        if (!root.get(list).isArray()) return false;
+        const auto& ma = root.get(list).asArray();
         if (ma.size() > 128) return false;
         for (const auto& item : ma)
         {
@@ -2063,9 +2111,10 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
     manualKick_.store(tmpManual.kick, std::memory_order_relaxed);
     manualSnare_.store(tmpManual.snare, std::memory_order_relaxed);
     setManualBars(tmpManual.bars);
-    heard_.forget();
-    for (const auto& [bar, heard] : tmpHeard)
-        heard_.store(bar, heard);
+    rewriteHeard([&] {
+        for (const auto& [bar, heard] : tmpHeard)
+            heard_.store(bar, heard);
+    });
 
     for (int b = 0; b < kNumMixerBuses; ++b)
     {

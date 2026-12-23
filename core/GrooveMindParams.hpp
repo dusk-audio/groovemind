@@ -15,6 +15,8 @@
 namespace groovemind
 {
 
+// Hosts know their automation by these numbers and projects by the symbols in kParamSpecs. What has been
+// released keeps both, and new parameters go to the end.
 enum ParamIndex : uint32_t
 {
     PARAM_STYLE = 0,
@@ -38,6 +40,7 @@ enum ParamIndex : uint32_t
     PARAM_CYMBALS_ENABLED,
     PARAM_FOLLOW_ENABLED,
     PARAM_FOLLOW_AMOUNT,
+    PARAM_FOLLOW_SENSITIVITY, // does nothing any more: it keeps the numbers of those behind it
     PARAM_ARRANGER_ENABLED,
     PARAM_LIVELOOP_ENABLED,
     PARAM_DYNAMIC_SCALING,
@@ -62,8 +65,8 @@ enum ParamIndex : uint32_t
     PARAM_TEMPO_FEEL,
     PARAM_REGION_LENGTH,
     PARAM_FILL_END,
-    PARAM_FILL_LOCK,
     PARAM_FILL_AMOUNT,
+    PARAM_FILL_LOCK,
     PARAM_HUMANIZE,
     PARAM_REGENERATE,
     PARAM_COUNT
@@ -123,11 +126,11 @@ static constexpr const char* kFillModeNames[] = {
 static constexpr uint8_t kNumFillModes = 3;
 
 static constexpr const char* kFillLengthNames[] = {
-    "Auto", "1 Beat", "2 Beats", "1 Bar", "2 Bars"
+    "1 Beat", "2 Beats", "1 Bar", "2 Bars", "Auto"
 };
 static constexpr uint8_t kNumFillLengths = 5;
 
-static constexpr int kFillLengthBeats[] = { 0, 1, 2, 4, 8 }; // 0 = by fill complexity and phrase position
+static constexpr int kFillLengthBeats[] = { 1, 2, 4, 8, 0 }; // 0 = by fill complexity and phrase position
 
 static constexpr const char* kKickSnarePatternNames[] = {
     "Classic", "Driving", "Syncopated", "Pushed", "Busy",
@@ -202,8 +205,8 @@ static constexpr ParamSpec kParamSpecs[PARAM_COUNT] = {
     { PARAM_SWING,              "swing",              "Swing",              "",   ParamKind::Float,   0.0f,  1.0f,  0.0f,  nullptr,         0               },
     { PARAM_ACCENT_AMOUNT,      "accent_amount",      "Accents",            "",   ParamKind::Float,   0.0f,  1.0f,  0.55f, nullptr,         0               },
     { PARAM_FILL_MODE,          "fill_mode",          "Fill Mode",          "",   ParamKind::Enum,    0.0f,  2.0f,  0.0f, kFillModeNames,   kNumFillModes   },
-    { PARAM_FILL_COMPLEXITY,    "fill_complexity",    "Fill Complexity",    "",   ParamKind::Float,   0.0f,  1.0f,  0.55f, nullptr,         0               },
-    { PARAM_FILL_LENGTH,        "fill_length",        "Fill Length",        "",   ParamKind::Enum,    0.0f,  4.0f,  0.0f, kFillLengthNames, kNumFillLengths },
+    { PARAM_FILL_COMPLEXITY,    "fill_intensity",     "Fill Complexity",    "",   ParamKind::Float,   0.0f,  1.0f,  0.55f, nullptr,         0               },
+    { PARAM_FILL_LENGTH,        "fill_length",        "Fill Length",        "",   ParamKind::Enum,    0.0f,  4.0f,  4.0f, kFillLengthNames, kNumFillLengths },
     { PARAM_KICK_ENABLED,       "kick_enabled",       "Kick",               "",   ParamKind::Bool,    0.0f,  1.0f,  1.0f, nullptr,          0               },
     { PARAM_SNARE_ENABLED,      "snare_enabled",      "Snare",              "",   ParamKind::Bool,    0.0f,  1.0f,  1.0f, nullptr,          0               },
     { PARAM_HIHAT_ENABLED,      "hihat_enabled",      "Hi-Hat",             "",   ParamKind::Bool,    0.0f,  1.0f,  1.0f, nullptr,          0               },
@@ -211,6 +214,7 @@ static constexpr ParamSpec kParamSpecs[PARAM_COUNT] = {
     { PARAM_CYMBALS_ENABLED,    "cymbals_enabled",    "Cymbals",            "",   ParamKind::Bool,    0.0f,  1.0f,  1.0f, nullptr,          0               },
     { PARAM_FOLLOW_ENABLED,     "follow_enabled",     "Follow Track",       "",   ParamKind::Bool,    0.0f,  1.0f,  1.0f, nullptr,          0               },
     { PARAM_FOLLOW_AMOUNT,      "follow_amount",      "Follow Amount",      "",   ParamKind::Float,   0.0f,  1.0f,  1.0f, nullptr,          0               },
+    { PARAM_FOLLOW_SENSITIVITY, "follow_sensitivity", "Follow Sensitivity", "",   ParamKind::Float,   0.0f,  1.0f,  0.50f, nullptr,         0               },
     { PARAM_ARRANGER_ENABLED,   "arranger_enabled",   "Arranger",           "",   ParamKind::Bool,    0.0f,  1.0f,  0.0f, nullptr,          0               },
     { PARAM_LIVELOOP_ENABLED,   "liveloop_enabled",   "LiveLoop",           "",   ParamKind::Bool,    0.0f,  1.0f,  0.0f, nullptr,          0               },
     { PARAM_DYNAMIC_SCALING,    "dynamic_scaling",    "Dynamic Layering",   "",   ParamKind::Float,   0.0f,  1.0f,  0.75f, nullptr,         0               },
@@ -235,15 +239,18 @@ static constexpr ParamSpec kParamSpecs[PARAM_COUNT] = {
     { PARAM_TEMPO_FEEL,         "tempo_feel",         "Tempo Feel",         "",   ParamKind::Enum,    0.0f,  3.0f,  0.0f, kTempoFeelNames,  kNumTempoFeelNames },
     { PARAM_REGION_LENGTH,      "region_length",      "Region Length",      "",   ParamKind::Enum,    0.0f,  3.0f,  1.0f, kRegionLengthNames, kNumRegionLengths },
     { PARAM_FILL_END,           "fill_end",           "Fill End",           "",   ParamKind::Enum,    0.0f,  5.0f,  0.0f, kFillEndNames,    kNumFillEndNames },
-    { PARAM_FILL_LOCK,          "fill_lock",          "Lock Fills",         "",   ParamKind::Bool,    0.0f,  1.0f,  0.0f, nullptr,          0               },
     { PARAM_FILL_AMOUNT,        "fill_amount",        "Fill Amount",        "",   ParamKind::Float,   0.0f,  1.0f,  0.30f, nullptr,         0               },
+    { PARAM_FILL_LOCK,          "fill_lock",          "Lock Fills",         "",   ParamKind::Bool,    0.0f,  1.0f,  0.0f, nullptr,          0               },
     { PARAM_HUMANIZE,           "humanize",           "Humanize",           "",   ParamKind::Float,   0.0f,  1.0f,  0.50f, nullptr,         0               },
     { PARAM_REGENERATE,         "regenerate",         "Regenerate",         "",   ParamKind::Trigger, 0.0f,  1.0f,  0.0f, nullptr,          0               },
 };
 
-// Logic showed the texts of its own MIDI Mono Mode for the last but one of an instrument's 48 parameters,
-// so that place belongs to one without named choices.
-static_assert(kParamSpecs[PARAM_COUNT - 2].kind != ParamKind::Enum);
+// Logic showed the texts of its own MIDI Mono Mode for the last but one of an instrument's 48 parameters.
+// Whether it counts from the front or from the back, that place belongs to one without named choices.
+static_assert(kParamSpecs[46].kind == ParamKind::Float && kParamSpecs[PARAM_COUNT - 2].kind == ParamKind::Float);
+
+// Kept for the hosts' sake only, see ParamIndex.
+constexpr bool isRetiredParam(uint32_t index) noexcept { return index == PARAM_FOLLOW_SENSITIVITY; }
 
 inline float normalizeParamValue(uint32_t index, float value) noexcept
 {

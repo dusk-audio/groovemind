@@ -1772,8 +1772,11 @@ void SessionDrummer::compose(const CompositionContext& ctx,
     if (p.feel == TempoFeel::DoubleTime)
         patterns[1] = buildPattern(p, firstPattern + 1);
 
+    // A tom in place of the snare is still a tom: without those it is the snare after all.
+    const SnareArticulation snareSound = session.snareArticulation == SnareArticulation::Tom && !familyOn(ctx, DrumFamily::Tom)
+                                       ? SnareArticulation::Center : session.snareArticulation;
     const DrumPiece snarePiece = [&]() noexcept {
-        switch (session.snareArticulation)
+        switch (snareSound)
         {
             case SnareArticulation::Center:    return DrumPiece::Snare;
             case SnareArticulation::Rimshot:   return DrumPiece::SnareRimshot;
@@ -1789,9 +1792,9 @@ void SessionDrummer::compose(const CompositionContext& ctx,
         return (style.preferRimshotOnLoud && p.intensity > 0.78f) ? DrumPiece::SnareRimshot : DrumPiece::Snare;
     }();
     // Comping and ghosts stay on the drum unless the player was told to use the stick or a tom.
-    const DrumPiece softPiece = session.snareArticulation == SnareArticulation::Sidestick ? DrumPiece::SnareSidestick
-                              : session.snareArticulation == SnareArticulation::Tom       ? DrumPiece::TomHigh
-                                                                                          : DrumPiece::Snare;
+    const DrumPiece softPiece = snareSound == SnareArticulation::Sidestick ? DrumPiece::SnareSidestick
+                              : snareSound == SnareArticulation::Tom       ? DrumPiece::TomHigh
+                                                                           : DrumPiece::Snare;
 
     // Step of the pattern heard at `st` of this bar, or -1 between the steps of a half-time feel.
     auto patternStep = [&](int st) noexcept {

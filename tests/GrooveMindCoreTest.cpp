@@ -1177,8 +1177,10 @@ void testStockKits()
     writeKit(kits / "Soft_Brushes.sfz", 300.0f);
     writeKit(kits / "Somebody_Elses.sfz", 400.0f);
     const auto own = writeKit(tmpDir / "own.sfz", 500.0f);
+    std::filesystem::create_directories(tmpDir / "elsewhere", ec);
+    writeKit(tmpDir / "elsewhere" / "Dusty_Breaks.sfz", 450.0f);
     std::ofstream(tmpDir / "Drums.gmpak" / "manifest.json")
-        << "{\"id\":\"" << kStockKitPackId << "\",\"name\":\"Drums\",\"kits\":[\"Kits/Studio_Maple.sfz\","
+        << "{\"id\":\"" << kStockKitPackId << "\",\"name\":\"Drums\",\"kits\":[\"../elsewhere/Dusty_Breaks.sfz\",\"Kits/Studio_Maple.sfz\","
         << "{\"name\":\"Open Road\",\"sfz\":\"Kits/Open_Road.sfz\"},\"Kits/Soft_Brushes.sfz\",\"Kits/Somebody_Elses.sfz\"]}";
 
     constexpr int kFrames = 512;
@@ -1200,6 +1202,7 @@ void testStockKits()
 
     // 2. The pack is recognised, and its kits are not mixed up with the user's.
     check(engine->scanExpansions(tmpDir) == 1 && engine->expansions().loadedPaks().front().kitsAdded == 3, "The pack of kits is found");
+    check(engine->expansions().stockKits()[KIT_DUSTY].empty(), "A kit that is not in the pack is none of GrooveMind's own");
     check(std::none_of(engine->expansions().kits().begin(), engine->expansions().kits().end(),
                        [](const DiscoveredSfzKit& k) { return k.sfzPath.filename() == "Open_Road.sfz"; }), "Its kits are not listed twice");
     std::this_thread::sleep_for(60ms);
@@ -1273,6 +1276,66 @@ void testStockKits()
     check(engine->settleKit(10s) && playing() == KIT_ROAD && sampler.getPersistedKitPath() == lost.u8string(),
           "Where a project's SFZ kit is missing, the drummer's kit plays, and the project keeps its path");
 
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+}
+
+// Kits change from two threads at once while the audio goes on: nobody waits for ever, and nothing is
+// freed that still sounds.
+void testKitsChangeFromManySides()
+{
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_kit_crowd";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    const std::filesystem::path kits[] = { tmpDir / "one.sfz", tmpDir / "two.sfz" };
+    for (int k = 0; k < 2; ++k)
+    {
+        const std::string wav = k == 0 ? "one.wav" : "two.wav";
+        check(writeTestWav(tmpDir / wav, 200.0f + 100.0f * static_cast<float>(k), 0.5f, 48000), "Write kit sample");
+        std::ofstream(kits[k]) << "<global> loop_mode=one_shot\n<region> key=36 sample=" << wav << "\n<region> key=38 sample=" << wav << "\n";
+    }
+
+    SfzDrumSampler sampler;
+    sampler.prepare(48000.0, 256);
+    std::atomic<bool> done{ false };
+    std::atomic<int>  loaded{ 0 };
+    bool finite = true;
+    std::thread audio([&] {
+        std::array<std::array<float, 256>, kNumMixerBuses> l{}, r{};
+        float* pL[kNumMixerBuses];
+        float* pR[kNumMixerBuses];
+        for (size_t b = 0; b < kNumMixerBuses; ++b)
+        {
+            pL[b] = l[b].data();
+            pR[b] = r[b].data();
+        }
+        for (int block = 0; !done.load(); ++block)
+        {
+            if (block % 8 == 0)
+                sampler.triggerHit(DrumPiece::Kick, 0.9f, Limb::RightFoot, 0);
+            sampler.renderBlock(pL, pR, 256);
+            for (const float x : l[BUS_KICK])
+                finite = finite && std::isfinite(x);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    std::vector<std::thread> crowd;
+    for (int who = 0; who < 2; ++who)
+        crowd.emplace_back([&, who] {
+            for (int i = 0; i < 12; ++i)
+            {
+                loaded += sampler.loadSfzFileSync(kits[(i + who) % 2]) ? 1 : 0;
+                if (i % 4 == 3)
+                    sampler.unloadSfzKit();
+            }
+        });
+    for (auto& t : crowd)
+        t.join();
+    done = true;
+    audio.join();
+    check(finite && loaded.load() == 24, "Every kit is loaded in the end");
     std::filesystem::remove_all(tmpDir, ec);
 #endif
 }
@@ -2385,6 +2448,11 @@ void testSfzKitSwitchingAndProjectRestore()
               && sampler.getPersistedKeymapOverride() == KitKeymap::SMDrums
               && !sampler.getTelemetry().lastError.empty(),
               "Project keeps naming its own kit and keymap when the kit is unavailable");
+        const auto first = sampler.getTelemetry();
+        sampler.restoreKitPath(missingSfz);
+        waitForLoad(sampler);
+        const auto second = sampler.getTelemetry();
+        check(second.lastError == first.lastError && second.failedLoads == first.failedLoads + 1, "The same failure twice counts twice");
         sampler.restoreKeymapOverride(KitKeymap::GM);
         check(sampler.keymap() == KitKeymap::GM,
               "Keymap of the built-in kit can be changed while the project's kit is unavailable");
@@ -2897,6 +2965,7 @@ int main()
     testArrangerLiveLoopAndMidiExportRoundTrip();
     testLimbBarEditorAndMidiControllerMap();
     testMiniPakExpansionAndSfzRoundRobinSampler();
+    testKitsChangeFromManySides();
     testDuskStudioInstalledSfzDiscovery();
     testEightBusDrumMixer();
     testDrumMixerSoftKneeContinuity();

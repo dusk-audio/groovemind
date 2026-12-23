@@ -82,6 +82,7 @@ private:
         int      index   = -1;
         bool     whole   = false; // listened to from its first beat on
         bool     cutIn   = false; // entered by a jump: what rings there looks like an onset
+        bool     late    = false; // ... to just behind the barline: the downbeat may have been missed
         bool     signal  = false;
         int64_t  from    = 0;     // sample it began at
         int64_t  settled = 0;     // sample after which no more onsets can turn up in it
@@ -103,6 +104,7 @@ private:
     Bar     now_{};
     Bar     last_{};
     double  end_       = 0.0; // where the song was after the last block
+    int64_t endSample_ = 0;   // ... and the detector
     double  soundedAt_ = 0.0; // where the last sound was, if there was one since the last jump
     bool    resting_ = true;
     int     quietAfter_ = 0;
