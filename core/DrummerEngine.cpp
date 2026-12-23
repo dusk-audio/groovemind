@@ -6,17 +6,29 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <thread>
 
 namespace groovemind
 {
+
+namespace
+{
+// What the editor's kit shows of a hit.
+void raise(std::atomic<float>& energy, float level) noexcept
+{
+    energy.store(std::max(level, energy.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+}
+} // namespace
 
 DrummerEngine::DrummerEngine()
 {
     for (uint32_t i = 0; i < PARAM_COUNT; ++i)
         params_[i].store(kParamSpecs[i].def, std::memory_order_relaxed);
+    mixer_.setChannelGainDb(BUS_MAIN, kParamSpecs[PARAM_MAIN_GAIN_DB].def);
     for (auto& pt : pocketTrimMs_)
         pt.store(0.0f, std::memory_order_relaxed);
     for (auto& e : pieceEnergy_)
@@ -37,8 +49,7 @@ void DrummerEngine::prepare(double sampleRate, int maxBlockSize)
 
     sampler_.prepare(sampleRate_, maxBlockSize_);
     mixer_.prepare(sampleRate_, maxBlockSize_);
-    audioAnalyzer_.prepare(sampleRate_, maxBlockSize_);
-    followController_.prepare(sampleRate_, maxBlockSize_);
+    listener_.prepare(sampleRate_);
 
     for (int b = 0; b < kNumMixerBuses; ++b)
     {
@@ -47,7 +58,7 @@ void DrummerEngine::prepare(double sampleRate, int maxBlockSize)
     }
 
     reset();
-    // Pre-compose bar 0 so Limb Editor has immediate content before playback starts.
+    // Pre-compose bar 0 so the Bar Editor has immediate content before playback starts.
     ensureBarComposed(0, lastKnownBpm_);
 }
 
@@ -55,7 +66,9 @@ void DrummerEngine::reset() noexcept
 {
     wasPlaying_           = false;
     internalPpq_          = 0.0;
-    lastBlockEndPpq_      = -1.0;
+    lastBlockEndPpq_      = kNoPosition;
+    idleHostPpq_          = 0.0;
+    browsing_             = false;
     composedBarIndex_     = -1;
     barDirty_             = true;
     manualFillPending_    = false;
@@ -69,6 +82,9 @@ void DrummerEngine::reset() noexcept
 
     for (auto& p : pendingNoteOffs_)
         p.active = false;
+    heldSwirl_       = HeldSwirl{};
+    endedSwirlCount_ = 0;
+    idleBeat_        = 0.0;
     for (auto& e : pieceEnergy_)
         e.store(0.0f, std::memory_order_relaxed);
     for (auto& l : limbEnergy_)
@@ -76,8 +92,7 @@ void DrummerEngine::reset() noexcept
 
     sampler_.reset();
     mixer_.reset();
-    audioAnalyzer_.reset();
-    followController_.reset();
+    listener_.reset(); // what it has heard stays
 }
 
 bool DrummerEngine::loadFeelStats(const std::filesystem::path& timingStatsPath)
@@ -87,7 +102,15 @@ bool DrummerEngine::loadFeelStats(const std::filesystem::path& timingStatsPath)
 
 int DrummerEngine::scanExpansions(const std::filesystem::path& expansionsDir)
 {
-    return expansions_.scanDirectory(expansionsDir, styles_, drummers_);
+    const int found = expansions_.scanDirectory(expansionsDir, styles_, drummers_);
+    sampler_.setStockKits(expansions_.stockKits(), expansions_.stockKitPack());
+    return found;
+}
+
+bool DrummerEngine::settleKit(std::chrono::milliseconds patience)
+{
+    askForKit();
+    return sampler_.waitForKit(patience);
 }
 
 void DrummerEngine::refreshSfzKits()
@@ -102,21 +125,15 @@ void DrummerEngine::setParameter(uint32_t index, float value) noexcept
     const float snapped = normalizeParamValue(index, value);
     const float prev = params_[index].exchange(snapped, std::memory_order_relaxed);
 
+    // A new Style or Drummer replaces the one chosen from an expansion. The same value again does not: hosts
+    // repeat what they know, above all right after restoring a project, and nobody chose anything then.
     bool overrideCleared = false;
-    if (index == PARAM_STYLE)
-    {
-        if (activeStyleOverride_.exchange(-1, std::memory_order_relaxed) >= 0)
-            overrideCleared = true;
-    }
-    if (index == PARAM_DRUMMER)
-    {
-        if (activeDrummerOverride_.exchange(-1, std::memory_order_relaxed) >= 0)
-            overrideCleared = true;
-    }
+    if (index == PARAM_STYLE && !styleValueDue_.exchange(false, std::memory_order_relaxed) && snapped != prev)
+        overrideCleared = activeStyleOverride_.exchange(-1, std::memory_order_relaxed) >= 0;
+    if (index == PARAM_DRUMMER && !drummerValueDue_.exchange(false, std::memory_order_relaxed) && snapped != prev)
+        overrideCleared = activeDrummerOverride_.exchange(-1, std::memory_order_relaxed) >= 0;
 
-    if (index == PARAM_KIT)
-        sampler_.setSynthKitTone(static_cast<int>(snapped + 0.5f));
-    else if (index == PARAM_DYNAMIC_SCALING)
+    if (index == PARAM_DYNAMIC_SCALING)
         sampler_.setDynamicScalingAmount(snapped);
     else if (index == PARAM_ACCUMULATION)
         sampler_.setAccumulationAmount(snapped);
@@ -132,11 +149,15 @@ void DrummerEngine::setParameter(uint32_t index, float value) noexcept
     {
         manualFillPending_ = true;
     }
+    else if (index == PARAM_REGENERATE && snapped >= 0.5f && prev < 0.5f)
+    {
+        regenerate();
+    }
 
     if (overrideCleared
         || (index != PARAM_MAIN_GAIN_DB && index != PARAM_DELAY_MIX
             && index != PARAM_DYNAMIC_SCALING && index != PARAM_ACCUMULATION
-            && index != PARAM_INTERNAL_PLAY && std::abs(snapped - prev) > 1e-4f))
+            && index != PARAM_INTERNAL_PLAY && !isRetiredParam(index) && std::abs(snapped - prev) > 1e-4f))
     {
         barDirty_ = true;
     }
@@ -155,15 +176,84 @@ void DrummerEngine::triggerManualFill() noexcept
     barDirty_ = true;
 }
 
+void DrummerEngine::regenerate() noexcept
+{
+    const uint32_t seed = variationSeed_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (getParameter(PARAM_FILL_LOCK) < 0.5f)
+        fillSeed_.store(seed, std::memory_order_relaxed);
+    barDirty_ = true;
+}
+
+void DrummerEngine::setManualStep(bool snare, int slot, bool on) noexcept
+{
+    if (slot < 0 || slot >= ManualPattern::kMaxBars * ManualPattern::kSlotsPerBar)
+        return;
+    const uint64_t bit = uint64_t{ 1 } << slot;
+    auto& lane = snare ? manualSnare_ : manualKick_;
+    if (on)
+        lane.fetch_or(bit, std::memory_order_relaxed);
+    else
+        lane.fetch_and(~bit, std::memory_order_relaxed);
+    barDirty_ = true;
+}
+
+void DrummerEngine::setManualBars(int bars) noexcept
+{
+    manualBars_.store(ManualPattern::sanitizeBars(bars), std::memory_order_relaxed);
+    barDirty_ = true;
+}
+
+void DrummerEngine::clearManualPattern() noexcept
+{
+    manualKick_.store(0u, std::memory_order_relaxed);
+    manualSnare_.store(0u, std::memory_order_relaxed);
+    barDirty_ = true;
+}
+
+ManualPattern DrummerEngine::manualPattern() const noexcept
+{
+    ManualPattern m{};
+    m.kick  = manualKick_.load(std::memory_order_relaxed);
+    m.snare = manualSnare_.load(std::memory_order_relaxed);
+    m.bars  = manualBars_.load(std::memory_order_relaxed);
+    return m;
+}
+
 void DrummerEngine::handleIncomingMidiNote(uint8_t note, uint8_t velocity, int delaySamples) noexcept
 {
-    if (velocity == 0)
-        return;
     const float normVel = static_cast<float>(std::min<uint8_t>(velocity, 127)) / 127.0f;
     const DrumPiece piece = midiNoteToPiece(static_cast<int>(note), sampler_.keymap());
+    if (isSustained(piece))
+    {
+        if (velocity == 0)
+        {
+            if (heldSwirl_.held && endedSwirlCount_ < static_cast<int>(endedSwirls_.size()))
+            {
+                heldSwirl_.to = delaySamples;
+                endedSwirls_[static_cast<size_t>(endedSwirlCount_++)] = heldSwirl_;
+            }
+            heldSwirl_ = HeldSwirl{};
+            return;
+        }
+        if (!heldSwirl_.held)
+            heldSwirl_.from = delaySamples;
+        heldSwirl_.held  = true;
+        heldSwirl_.level = normVel;
+        return;
+    }
+    if (velocity == 0)
+        return;
     sampler_.triggerHit(piece, normVel, Limb::RightHand, delaySamples);
-    pieceEnergy_[static_cast<size_t>(piece)].store(std::max(normVel, pieceEnergy_[static_cast<size_t>(piece)].load(std::memory_order_relaxed)),
-                                                   std::memory_order_relaxed);
+    raise(pieceEnergy_[static_cast<size_t>(piece)], normVel);
+}
+
+// Whoever turns a controller chooses, even the value that already lies under an expansion's style or drummer.
+void DrummerEngine::chooseBuiltIn(uint32_t index, float value) noexcept
+{
+    auto& expansionsChoice = index == PARAM_STYLE ? activeStyleOverride_ : activeDrummerOverride_;
+    if (expansionsChoice.exchange(-1, std::memory_order_relaxed) >= 0)
+        barDirty_ = true;
+    setParameter(index, value);
 }
 
 void DrummerEngine::applyMidiCcAction(const MidiCcAction& action) noexcept
@@ -172,10 +262,10 @@ void DrummerEngine::applyMidiCcAction(const MidiCcAction& action) noexcept
     switch (action.target)
     {
         case MidiControlTarget::Style:
-            setParameter(PARAM_STYLE, std::floor(v * static_cast<float>(kNumStyles - 1) + 0.5f));
+            chooseBuiltIn(PARAM_STYLE, std::floor(v * static_cast<float>(kNumStyles - 1) + 0.5f));
             break;
         case MidiControlTarget::Drummer:
-            setParameter(PARAM_DRUMMER, std::floor(v * static_cast<float>(kNumDrummers - 1) + 0.5f));
+            chooseBuiltIn(PARAM_DRUMMER, std::floor(v * static_cast<float>(kNumDrummers - 1) + 0.5f));
             break;
         case MidiControlTarget::Section:
             setParameter(PARAM_SECTION, std::floor(v * static_cast<float>(kNumSections - 1) + 0.5f));
@@ -190,7 +280,7 @@ void DrummerEngine::applyMidiCcAction(const MidiCcAction& action) noexcept
         case MidiControlTarget::FillMode:
             setParameter(PARAM_FILL_MODE, std::floor(v * static_cast<float>(kNumFillModes - 1) + 0.5f));
             break;
-        case MidiControlTarget::FillIntensity: setParameter(PARAM_FILL_INTENSITY, v); break;
+        case MidiControlTarget::FillComplexity: setParameter(PARAM_FILL_COMPLEXITY, v); break;
         case MidiControlTarget::FillLength:
             setParameter(PARAM_FILL_LENGTH, std::floor(v * static_cast<float>(kNumFillLengths - 1) + 0.5f));
             break;
@@ -222,6 +312,28 @@ void DrummerEngine::applyMidiCcAction(const MidiCcAction& action) noexcept
             mixer_.setDelaySettings(ds);
             break;
         }
+        case MidiControlTarget::KickSnarePattern:
+            setParameter(PARAM_KICK_SNARE_PATTERN, std::floor(v * static_cast<float>(kNumKickSnarePatternNames - 1) + 0.5f));
+            break;
+        case MidiControlTarget::Timekeeper:
+            setParameter(PARAM_TIMEKEEPER, std::floor(v * static_cast<float>(kNumTimekeeperNames - 1) + 0.5f));
+            break;
+        case MidiControlTarget::TimekeeperPattern:
+            setParameter(PARAM_TIMEKEEPER_PATTERN, std::floor(v * static_cast<float>(kNumTimekeeperPatternNames - 1) + 0.5f));
+            break;
+        case MidiControlTarget::FillAmount:    setParameter(PARAM_FILL_AMOUNT, v); break;
+        case MidiControlTarget::GhostNotes:    setParameter(PARAM_GHOST_NOTES, v); break;
+        case MidiControlTarget::Dynamics:      setParameter(PARAM_DYNAMICS, v * 2.0f); break;
+        case MidiControlTarget::Percussion:
+            setParameter(PARAM_PERCUSSION, std::floor(v * static_cast<float>(kNumPercussionNames - 1) + 0.5f));
+            break;
+        case MidiControlTarget::Brushes:
+            setParameter(PARAM_BRUSHES, std::floor(v * static_cast<float>(kNumBrushesNames - 1) + 0.5f));
+            break;
+        case MidiControlTarget::Swirl:         setParameter(PARAM_SWIRL, v); break;
+        case MidiControlTarget::Regenerate:
+            if (v >= 0.5f) regenerate();
+            break;
         case MidiControlTarget::None:
         default:
             break;
@@ -328,7 +440,7 @@ void DrummerEngine::drainCommands() noexcept
             }
             case EngineCommandKind::RerollLiveLoop:
             {
-                variationSeed_.fetch_add(1u, std::memory_order_relaxed);
+                regenerate();
                 const int len = liveLoop_.lengthBars();
                 const int startBar = std::max(0, composedBarIndex_);
                 liveLoop_.clear();
@@ -403,9 +515,8 @@ void DrummerEngine::drainCommands() noexcept
                 enableFillLayer_.store((cmd.a & 4) != 0, std::memory_order_relaxed);
                 barDirty_ = true;
                 break;
-            case EngineCommandKind::SetFeelVariations:
-                timingVariation_.store(std::clamp(cmd.f0, 0.0f, 1.0f), std::memory_order_relaxed);
-                powerVariation_.store(std::clamp(cmd.f1, 0.0f, 1.0f), std::memory_order_relaxed);
+            case EngineCommandKind::SetPowerVariation:
+                powerVariation_.store(std::clamp(cmd.f0, 0.0f, 1.0f), std::memory_order_relaxed);
                 barDirty_ = true;
                 break;
             case EngineCommandKind::SetExpansionStyleIndex:
@@ -422,104 +533,150 @@ void DrummerEngine::drainCommands() noexcept
     }
 }
 
-CompositionContext DrummerEngine::buildContextForBar(int barIndex,
-                                                     double bpm,
-                                                     ArrangerBarDecision& outArrDec) const noexcept
+int DrummerEngine::styleInUse() const noexcept
 {
+    const int expansion = activeStyleOverride_.load(std::memory_order_relaxed);
+    return expansion >= 0 ? expansion : static_cast<int>(getParameter(PARAM_STYLE) + 0.5f);
+}
+
+int DrummerEngine::drummerInUse() const noexcept
+{
+    const int expansion = activeDrummerOverride_.load(std::memory_order_relaxed);
+    return expansion >= 0 ? expansion : static_cast<int>(getParameter(PARAM_DRUMMER) + 0.5f);
+}
+
+bool DrummerEngine::prefersBrushes(int styleIndex, int drummerIndex) const noexcept
+{
+    if (styles_.get(styleIndex).session.brushes || drummers_.get(drummerIndex).brushes)
+        return true;
+    // Only a kit that somebody chose has a say. The drummer's own follows what is in their hands.
+    return sampler_.hasOwnKit() ? sampler_.isBrushKit()
+                                : stockKit(static_cast<int>(getParameter(PARAM_KIT) + 0.5f)).brushes;
+}
+
+bool DrummerEngine::brushesInHand(int styleIndex, int drummerIndex) const noexcept
+{
+    switch (static_cast<int>(getParameter(PARAM_BRUSHES) + 0.5f))
+    {
+        case 1:  return false;
+        case 2:  return true;
+        default: return prefersBrushes(styleIndex, drummerIndex);
+    }
+}
+
+int DrummerEngine::stockKitInUse() const noexcept
+{
+    const int chosen = static_cast<int>(getParameter(PARAM_KIT) + 0.5f);
+    if (chosen != KIT_OF_THE_DRUMMER)
+        return chosen;
+    const int   style   = styleInUse();
+    const auto& drummer = drummers_.get(drummerInUse());
+    const bool  brushes = brushesInHand(style, drummerInUse());
+    const int   ofStyle = styles_.get(style).session.kit;
+    if (ofStyle != KIT_OF_THE_DRUMMER && stockKit(ofStyle).brushes == brushes)
+        return ofStyle;
+    return brushes ? drummer.brushKit : drummer.kit;
+}
+
+void DrummerEngine::askForKit() noexcept
+{
+    const int kit = stockKitInUse();
+    sampler_.setSynthKitTone(stockKit(kit).builtInTone);
+    sampler_.selectStockKit(kit);
+}
+
+CompositionContext DrummerEngine::buildBaseContext(double bpm) const noexcept
+{
+    auto on     = [this](uint32_t index) noexcept { return getParameter(index) >= 0.5f; };
+    auto choice = [this](uint32_t index) noexcept { return static_cast<int>(getParameter(index) + 0.5f); };
+
     CompositionContext ctx{};
-    const int styleOv = activeStyleOverride_.load(std::memory_order_relaxed);
-    const int drumOv  = activeDrummerOverride_.load(std::memory_order_relaxed);
-    ctx.styleIndex   = (styleOv >= 0) ? styleOv : static_cast<int>(getParameter(PARAM_STYLE) + 0.5f);
-    ctx.drummerIndex = (drumOv >= 0)  ? drumOv  : static_cast<int>(getParameter(PARAM_DRUMMER) + 0.5f);
-    ctx.sectionIndex = static_cast<int>(getParameter(PARAM_SECTION) + 0.5f);
-    ctx.barIndex     = std::max(0, barIndex);
-    ctx.barInSection = ctx.barIndex;
+    ctx.styleIndex   = styleInUse();
+    ctx.drummerIndex = drummerInUse();
+    ctx.sectionIndex = choice(PARAM_SECTION);
     ctx.bpm          = std::clamp(bpm, 30.0, 300.0);
 
     ctx.complexity        = getParameter(PARAM_COMPLEXITY);
     ctx.loudness          = getParameter(PARAM_LOUDNESS);
     ctx.energy            = getParameter(PARAM_ENERGY);
     ctx.accentAmount      = getParameter(PARAM_ACCENT_AMOUNT);
-    const int fillMode    = static_cast<int>(getParameter(PARAM_FILL_MODE) + 0.5f);
+    const int fillMode    = choice(PARAM_FILL_MODE);
     ctx.enableGrooveLayer = enableGrooveLayer_.load(std::memory_order_relaxed);
     ctx.enableAccentLayer = enableAccentLayer_.load(std::memory_order_relaxed);
     ctx.enableFillLayer   = enableFillLayer_.load(std::memory_order_relaxed) && (fillMode != 2);
     ctx.variationSeed     = variationSeed_.load(std::memory_order_relaxed);
-
-    ctx.familyEnabled = {
-        getParameter(PARAM_KICK_ENABLED) >= 0.5f,
-        getParameter(PARAM_SNARE_ENABLED) >= 0.5f,
-        getParameter(PARAM_HIHAT_ENABLED) >= 0.5f,
-        getParameter(PARAM_TOMS_ENABLED) >= 0.5f,
-        getParameter(PARAM_CYMBALS_ENABLED) >= 0.5f
-    };
+    ctx.familyEnabled     = { on(PARAM_KICK_ENABLED), on(PARAM_SNARE_ENABLED), on(PARAM_HIHAT_ENABLED),
+                              on(PARAM_TOMS_ENABLED), on(PARAM_CYMBALS_ENABLED) };
 
     ctx.feel.grooveAmount    = getParameter(PARAM_GROOVE);
     ctx.feel.pushPull        = getParameter(PARAM_PUSH_PULL);
     ctx.feel.swing           = getParameter(PARAM_SWING);
+    ctx.feel.swingGrid       = static_cast<SwingGrid>(choice(PARAM_SWING_GRID));
+    ctx.feel.dynamics        = getParameter(PARAM_DYNAMICS);
     ctx.feel.loudness        = ctx.loudness;
-    ctx.feel.timingVariation = timingVariation_.load(std::memory_order_relaxed);
+    ctx.feel.timingVariation = getParameter(PARAM_HUMANIZE);
     ctx.feel.powerVariation  = powerVariation_.load(std::memory_order_relaxed);
     for (int f = 0; f < kNumDrumFamilies; ++f)
         ctx.feel.pocketTrimMs[static_cast<size_t>(f)] = pocketTrimMs_[static_cast<size_t>(f)].load(std::memory_order_relaxed);
 
-    // Follow Mode input modulation.
-    const bool followOn = getParameter(PARAM_FOLLOW_ENABLED) >= 0.5f;
-    const auto& analysis = audioAnalyzer_.getAnalysis();
-    const auto& extracted = followController_.getExtractedGroove();
-    if (followOn && (analysis.isActive || extracted.isValid))
-    {
-        ctx.followActive  = true;
-        ctx.followAmount  = getParameter(PARAM_FOLLOW_AMOUNT);
-        ctx.followEnergy  = std::clamp(analysis.smoothedEnergy, 0.0f, 1.0f);
-        ctx.followDensity = std::clamp(analysis.onsetDensity, 0.0f, 1.0f);
-        for (size_t i = 0; i < 16; ++i)
-            ctx.followAccentGrid[i] = extracted.isValid
-                ? std::clamp(extracted.velocityMultipliers[i] - 0.5f, 0.0f, 1.0f)
-                : 0.0f;
-    }
+    auto& session = ctx.session;
+    session.enabled                = on(PARAM_SESSION_MODE);
+    session.kickSnarePattern       = choice(PARAM_KICK_SNARE_PATTERN);
+    session.timekeeper             = static_cast<TimekeeperFocus>(choice(PARAM_TIMEKEEPER));
+    session.timekeeperPattern      = choice(PARAM_TIMEKEEPER_PATTERN);
+    session.timekeeperArticulation = choice(PARAM_TIMEKEEPER_ARTICULATION);
+    session.snareArticulation      = static_cast<SnareArticulation>(choice(PARAM_SNARE_ARTICULATION));
+    session.percussion             = static_cast<PercussionPattern>(choice(PARAM_PERCUSSION));
+    session.tempoFeel              = static_cast<TempoFeel>(choice(PARAM_TEMPO_FEEL));
+    session.ghostNotes             = getParameter(PARAM_GHOST_NOTES);
+    session.fillAmount             = getParameter(PARAM_FILL_AMOUNT);
+    session.fillEnd                = static_cast<FillEndPreset>(choice(PARAM_FILL_END));
+    session.autoFills              = fillMode == 0;
+    session.regionBars             = regionLengthIndexToBars(choice(PARAM_REGION_LENGTH));
+    session.manualPattern          = on(PARAM_MANUAL_PATTERN);
+    session.manual                 = manualPattern();
+    session.grooveSeed             = ctx.variationSeed;
+    session.fillSeed               = fillSeed_.load(std::memory_order_relaxed);
+    session.brushes                = brushesInHand(ctx.styleIndex, ctx.drummerIndex);
+    session.swirl                  = getParameter(PARAM_SWIRL);
 
-    ctx.fillIntensity   = getParameter(PARAM_FILL_INTENSITY);
-    ctx.fillLengthBeats = fillLengthIndexToBeats(static_cast<int>(getParameter(PARAM_FILL_LENGTH) + 0.5f));
+    // In a part that always rolls in sixteenths, eighth swing would leave holes.
+    if (session.enabled && styles_.get(ctx.styleIndex).session.busyHats < 0.2f)
+        ctx.feel.swingGrid = SwingGrid::Sixteenth;
+
+    ctx.fillIntensity   = getParameter(PARAM_FILL_COMPLEXITY);
+    ctx.fillLengthBeats = fillLengthIndexToBeats(choice(PARAM_FILL_LENGTH));
+
+    ctx.follow       = on(PARAM_FOLLOW_ENABLED) ? &heard_ : nullptr;
+    ctx.followAmount = getParameter(PARAM_FOLLOW_AMOUNT);
+    return ctx;
+}
+
+CompositionContext DrummerEngine::buildContextForBar(int barIndex,
+                                                     double bpm,
+                                                     ArrangerBarDecision& outArrDec) const noexcept
+{
+    CompositionContext ctx = buildBaseContext(bpm);
+    ctx.barIndex = std::max(0, barIndex);
+    const int fillMode = static_cast<int>(getParameter(PARAM_FILL_MODE) + 0.5f);
+
+    const CompositionContext globals = ctx;
 
     // Arranger evaluation (overrides section, energy, transition & repetition fills).
-    const bool arrangerOn = getParameter(PARAM_ARRANGER_ENABLED) >= 0.5f;
-    if (arrangerOn && arranger_.partCount() > 0)
+    const bool arrangerOn = getParameter(PARAM_ARRANGER_ENABLED) >= 0.5f && arranger_.partCount() > 0;
+    if (arrangerOn)
     {
         outArrDec = arranger_.evaluateBar(ctx.barIndex);
-        ctx.sectionIndex    = outArrDec.sectionIndex;
-        ctx.barInSection    = outArrDec.barInPart;
-        ctx.crashOnDownbeat = outArrDec.crashOnDownbeat;
-        if (outArrDec.energyOverride >= 0.0f)     ctx.energy     = outArrDec.energyOverride;
-        if (outArrDec.complexityOverride >= 0.0f) ctx.complexity = outArrDec.complexityOverride;
-        if (outArrDec.loudnessOverride >= 0.0f)
-        {
-            ctx.loudness      = outArrDec.loudnessOverride;
-            ctx.feel.loudness = outArrDec.loudnessOverride;
-        }
-
-        if (fillMode != 2 && outArrDec.triggerFill)
-        {
-            ctx.fillActive      = true;
-            ctx.fillLengthBeats = outArrDec.fillLengthBeats;
-            ctx.fillBarOffset   = outArrDec.fillBarOffset;
-            ctx.fillIntensity   = outArrDec.fillIntensity;
-        }
+        applyArrangerDecision(ctx, outArrDec);
     }
     else
     {
+        const int phraseBars = ctx.session.enabled ? ctx.session.regionBars : 4;
         outArrDec = ArrangerBarDecision{};
-        outArrDec.sectionIndex = ctx.sectionIndex;
-        outArrDec.barInPart    = ctx.barIndex % 4;
-        outArrDec.partTotalBars = 4;
-
-        // Free-play Auto Fill every 4th bar (bar 3, 7, 11, ...) when Fill Mode == Auto.
-        if (fillMode == 0 && (ctx.barIndex % 4) == 3)
-        {
-            ctx.fillActive = true;
-        }
-        if ((ctx.barIndex % 4) == 0 && ctx.barIndex > 0)
-            ctx.crashOnDownbeat = true;
+        outArrDec.sectionIndex  = ctx.sectionIndex;
+        outArrDec.barInPart     = ctx.barIndex % phraseBars;
+        outArrDec.partTotalBars = phraseBars;
+        applyFreePlay(ctx);
     }
 
     // Manual fill override takes highest priority unless Fill Mode == Off.
@@ -527,53 +684,48 @@ CompositionContext DrummerEngine::buildContextForBar(int barIndex,
         && (manualFillPending_.load(std::memory_order_relaxed) || ctx.barIndex == lastBarTriggeredFill_))
     {
         ctx.fillActive = true;
+        if (ctx.session.enabled) // one bar at most: nothing continues it in the next bar
+            ctx.fillLengthBeats = std::min(ctx.fillLengthBeats, 4);
     }
 
+    resolveSessionBar(ctx, globals, arrangerOn ? &arranger_ : nullptr, styles_, drummers_,
+                      ctx.barIndex == lastBarTriggeredFill_ + 1);
     return ctx;
 }
 
-CompositionContext DrummerEngine::buildExportBaseContext(double bpm) const noexcept
+SessionRegionPlan DrummerEngine::getSessionRegionPlan(int barIndex) const noexcept
 {
-    CompositionContext ctx{};
-    const int styleOv = activeStyleOverride_.load(std::memory_order_relaxed);
-    const int drumOv  = activeDrummerOverride_.load(std::memory_order_relaxed);
-    ctx.styleIndex   = (styleOv >= 0) ? styleOv : static_cast<int>(getParameter(PARAM_STYLE) + 0.5f);
-    ctx.drummerIndex = (drumOv >= 0)  ? drumOv  : static_cast<int>(getParameter(PARAM_DRUMMER) + 0.5f);
-    ctx.sectionIndex = static_cast<int>(getParameter(PARAM_SECTION) + 0.5f);
-    ctx.barIndex     = 0;
-    ctx.barInSection = 0;
-    ctx.bpm          = std::clamp(bpm, 30.0, 300.0);
+    const auto arranger = getArrangerSnapshot();
+    const bool arrangerOn = getParameter(PARAM_ARRANGER_ENABLED) >= 0.5f && arranger.partCount() > 0;
+    const CompositionContext globals = buildBaseContext(telBpm_.load(std::memory_order_relaxed));
 
-    ctx.complexity        = getParameter(PARAM_COMPLEXITY);
-    ctx.loudness          = getParameter(PARAM_LOUDNESS);
-    ctx.energy            = getParameter(PARAM_ENERGY);
-    ctx.accentAmount      = getParameter(PARAM_ACCENT_AMOUNT);
-    const int fillMode    = static_cast<int>(getParameter(PARAM_FILL_MODE) + 0.5f);
-    ctx.enableGrooveLayer = enableGrooveLayer_.load(std::memory_order_relaxed);
-    ctx.enableAccentLayer = enableAccentLayer_.load(std::memory_order_relaxed);
-    ctx.enableFillLayer   = enableFillLayer_.load(std::memory_order_relaxed) && (fillMode != 2);
-    ctx.variationSeed     = variationSeed_.load(std::memory_order_relaxed);
+    const int bar = std::max(0, barIndex);
+    const auto dec = arranger.evaluateBar(bar);
+    SessionRegionPlan plan{};
+    plan.bars     = std::clamp(arrangerOn ? dec.partTotalBars : globals.session.regionBars, 1, SessionRegionPlan::kMaxBars);
+    plan.firstBar = std::max(0, bar - (arrangerOn ? dec.barInPart : bar % plan.bars));
 
-    ctx.familyEnabled = {
-        getParameter(PARAM_KICK_ENABLED) >= 0.5f,
-        getParameter(PARAM_SNARE_ENABLED) >= 0.5f,
-        getParameter(PARAM_HIHAT_ENABLED) >= 0.5f,
-        getParameter(PARAM_TOMS_ENABLED) >= 0.5f,
-        getParameter(PARAM_CYMBALS_ENABLED) >= 0.5f
-    };
-
-    ctx.feel.grooveAmount    = getParameter(PARAM_GROOVE);
-    ctx.feel.pushPull        = getParameter(PARAM_PUSH_PULL);
-    ctx.feel.swing           = getParameter(PARAM_SWING);
-    ctx.feel.loudness        = ctx.loudness;
-    ctx.feel.timingVariation = timingVariation_.load(std::memory_order_relaxed);
-    ctx.feel.powerVariation  = powerVariation_.load(std::memory_order_relaxed);
-    for (int f = 0; f < kNumDrumFamilies; ++f)
-        ctx.feel.pocketTrimMs[static_cast<size_t>(f)] = pocketTrimMs_[static_cast<size_t>(f)].load(std::memory_order_relaxed);
-
-    ctx.fillIntensity   = getParameter(PARAM_FILL_INTENSITY);
-    ctx.fillLengthBeats = fillLengthIndexToBeats(static_cast<int>(getParameter(PARAM_FILL_LENGTH) + 0.5f));
-    return ctx;
+    for (int i = 0; i < plan.bars; ++i)
+    {
+        CompositionContext ctx = globals;
+        ctx.barIndex = plan.firstBar + i;
+        if (arrangerOn)
+            applyArrangerDecision(ctx, arranger.evaluateBar(ctx.barIndex));
+        resolveSessionBar(ctx, globals, arrangerOn ? &arranger : nullptr, styles_, drummers_);
+        plan.bar[static_cast<size_t>(i)] = ctx.session.bar;
+        if (i == 0)
+        {
+            const StyleModel& style = styles_.get(ctx.styleIndex);
+            plan.steps        = style.subdivisions;
+            plan.sectionIndex = ctx.sectionIndex;
+            plan.feel         = SessionDrummer::resolveTempoFeel(ctx, style);
+            plan.timekeeper   = SessionDrummer::resolveTimekeeper(ctx, style, drummers_.get(ctx.drummerIndex));
+            plan.brushes      = ctx.session.brushes;
+            plan.followed     = followTrack(ctx, style, drummers_.get(ctx.drummerIndex), plan.firstBar, plan.bars,
+                                            plan.feel == TempoFeel::HalfTime ? 2 : 1);
+        }
+    }
+    return plan;
 }
 
 ComposedBar DrummerEngine::applyUserEditsToLiveLoopBar(const ComposedBar& baseBar,
@@ -667,6 +819,7 @@ ComposedBar DrummerEngine::applyUserEditsToLiveLoopBar(const ComposedBar& baseBa
         ev.limb           = ed.limb;
         ev.layer          = EventLayer::UserEdit;
         ev.stepIndex      = ed.step;
+        ev.lengthBeats    = usualLengthBeats(ed.piece);
         candidates.add(ev);
     }
 
@@ -681,13 +834,14 @@ ComposedBar DrummerEngine::applyUserEditsToLiveLoopBar(const ComposedBar& baseBa
     return solved;
 }
 
-void DrummerEngine::ensureBarComposed(int barIndex, double bpm) noexcept
+void DrummerEngine::ensureBarComposed(int barIndex, double bpm, bool keepForLoop) noexcept
 {
     // Consume the dirty flag before composing so a parameter change arriving
     // concurrently during composition stays pending for the next block.
     const bool dirty = barDirty_.exchange(false, std::memory_order_relaxed);
     if (!dirty && barIndex == composedBarIndex_)
         return;
+    heardGeneration_ = heard_.generation();
 
     const bool sequential = (composedBarIndex_ >= 0 && barIndex == composedBarIndex_ + 1);
     const bool sameBar    = (composedBarIndex_ >= 0 && barIndex == composedBarIndex_);
@@ -736,7 +890,7 @@ void DrummerEngine::ensureBarComposed(int barIndex, double bpm) noexcept
 
     ArrangerBarDecision arrDec{};
     auto ctx = buildContextForBar(barIndex, bpm, arrDec);
-    if (prevBarWasFill_ && sequential)
+    if (prevBarWasFill_ && sequential && !ctx.session.enabled)
         ctx.crashOnDownbeat = true;
 
     lastLimbStats_ = composer_.composeBar(ctx, styles_, drummers_, feelEngine_,
@@ -761,8 +915,11 @@ void DrummerEngine::ensureBarComposed(int barIndex, double bpm) noexcept
     // Rolling background LiveLoop capture while LiveLoop is inactive:
     // keeps the most recent `lengthBars()` distinct bars ready so flipping
     // LiveLoop ON freezes the current groove rather than stale early bars.
-    liveLoop_.pushRollingBar(currentBar_);
-    publishLiveLoopSnapshot();
+    if (keepForLoop)
+    {
+        liveLoop_.pushRollingBar(currentBar_);
+        publishLiveLoopSnapshot();
+    }
 
     telDroppedConflicts_.store(lastLimbStats_.droppedConflicts, std::memory_order_relaxed);
     telReassignedLimbs_.store(lastLimbStats_.reassignedLimbs, std::memory_order_relaxed);
@@ -802,6 +959,27 @@ DrummerEngine::RestoredRtState DrummerEngine::readRtState() const noexcept
     return state;
 }
 
+template <typename Restore>
+void DrummerEngine::rewriteHeard(Restore&& restore) noexcept
+{
+    // Announce, then look whether the audio thread is at it. It does the same the other way round and
+    // gives way, so this waits for the rest of one block at most.
+    std::lock_guard<std::mutex> lock(heardMutex_);
+    rewritingHeard_.store(true);
+    while (listening_.load())
+        std::this_thread::yield();
+    heard_.forget();
+    restore();
+    dropListened_.store(true); // what the listener has not filed yet belongs to what is gone
+    rewritingHeard_.store(false);
+    barDirty_ = true;
+}
+
+void DrummerEngine::forgetTrack() noexcept
+{
+    rewriteHeard([] {});
+}
+
 ComposedBar DrummerEngine::getDisplayBarSnapshot() const noexcept
 {
     return publishedBar_.snapshot();
@@ -833,54 +1011,68 @@ void DrummerEngine::processBlock(const float* audioInL,
     midiOut.clear();
     drainCommands();
 
+    // Hosts restore the parameters right after the state, before they play. LV2 hosts leave out those that
+    // did not move, and then the next value is a choice again.
+    styleValueDue_.store(false, std::memory_order_relaxed);
+    drummerValueDue_.store(false, std::memory_order_relaxed);
+
     const double bpm = std::clamp(hostBpm > 10.0 ? hostBpm : lastKnownBpm_, 30.0, 300.0);
     lastKnownBpm_ = bpm;
 
-    // 1. Audio Follow Mode analysis (optional stereo sidechain/input).
-    const bool followEnabled = getParameter(PARAM_FOLLOW_ENABLED) >= 0.5f;
-    followController_.setEnabled(followEnabled);
-    if (followEnabled && audioInL != nullptr)
+    // 1. The track to follow, on the side chain. What it plays belongs to a bar of the song, so
+    //    only the host's transport counts.
+    listening_.store(true);
+    if (!rewritingHeard_.load()) // see rewriteHeard()
     {
-        const double followPpq = hostPlaying ? std::max(0.0, hostPpqPosition) : internalPpq_;
-        const float sens = getParameter(PARAM_FOLLOW_SENSITIVITY);
-        audioAnalyzer_.setSensitivity(sens);
-        audioAnalyzer_.processBlock(audioInL, audioInR ? audioInR : audioInL, numSamples, bpm, followPpq);
-        followController_.setSensitivity(sens);
-        followController_.setGrooveAmount(getParameter(PARAM_FOLLOW_AMOUNT));
-        followController_.processAudio(audioInL, audioInR ? audioInR : audioInL, numSamples, bpm, followPpq);
-    }
-
-    // 2. Pending MIDI note-offs (keeps DAW MIDI monitor/samplers cleanly closed).
-    for (auto& off : pendingNoteOffs_)
-    {
-        if (!off.active)
-            continue;
-        if (off.samplesRemaining < numSamples)
-        {
-            midiOut.addNoteOff(10, off.note, std::max(0, off.samplesRemaining));
-            off.active = false;
-        }
+        if (dropListened_.exchange(false))
+            listener_.reset();
+        if (hostPlaying && audioInL != nullptr && getParameter(PARAM_FOLLOW_ENABLED) >= 0.5f)
+            listener_.listen(audioInL, audioInR != nullptr ? audioInR : audioInL, numSamples, hostPpqPosition,
+                             bpm / (60.0 * sampleRate_), heard_);
         else
-        {
-            off.samplesRemaining -= numSamples;
-        }
+            listener_.rest(heard_);
     }
+    listening_.store(false);
 
-    // 3. Transport selection: host transport wins when playing; otherwise Preview Play toggle.
+    // 2. Transport selection: host transport wins when playing; otherwise Preview Play toggle.
     const bool internalPlay = getParameter(PARAM_INTERNAL_PLAY) >= 0.5f;
     const bool isPlaying    = hostPlaying || internalPlay;
 
     const double beatsPerSample = bpm / (60.0 * sampleRate_);
     const double blockBeats     = static_cast<double>(numSamples) * beatsPerSample;
 
+    // The hands are on the drums before the part they play is composed: a kit that has just
+    // finished loading may have changed what is in them.
+    {
+        const bool brushes = brushesInHand(styleInUse(), drummerInUse());
+        if (brushes != brushes_)
+        {
+            brushes_  = brushes;
+            barDirty_ = true;
+        }
+        sampler_.setBrushes(brushes);
+        askForKit();
+    }
+
+    // Where a hand stirs during this block, on the clock its circles follow: the song's, or one
+    // that just runs on while nothing plays.
+    std::array<SwirlSpan, 64> swirls{};
+    int    swirlCount = 0;
+    double swirlBeat  = idleBeat_;
+
     if (isPlaying)
     {
-        double startPpq = 0.0;
+        double startPpq = 0.0;   // where the block's first sample is
+        bool   jumped   = false; // this block does not carry on from the last one
         if (hostPlaying)
         {
-            startPpq = std::max(0.0, hostPpqPosition);
+            // Before bar 1 (count-in, or plug-ins running up to a bounce) the position is negative.
+            // Nothing plays there: taking it for 0 would strike the first beat in every block and
+            // leave the real one without its attack.
+            startPpq = hostPpqPosition;
             // Detect host seek/jump so bar re-syncs immediately.
-            if (!wasPlaying_ || (lastBlockEndPpq_ >= 0.0 && std::abs(startPpq - lastBlockEndPpq_) > 0.25))
+            jumped = !wasPlaying_ || std::abs(startPpq - lastBlockEndPpq_) > 0.25;
+            if (jumped)
             {
                 composedBarIndex_   = -1;
                 hasPrevBarBoundary_ = false;
@@ -889,11 +1081,13 @@ void DrummerEngine::processBlock(const float* audioInL,
                 currentIncomingBoundary_.clear();
                 barDirty_ = true;
             }
-            internalPpq_ = startPpq + blockBeats;
+            internalPpq_ = std::max(0.0, startPpq + blockBeats);
+            idleHostPpq_ = internalPpq_;
         }
         else
         {
-            if (!wasPlaying_)
+            jumped = !wasPlaying_;
+            if (jumped)
             {
                 internalPpq_        = 0.0;
                 composedBarIndex_   = -1;
@@ -907,12 +1101,39 @@ void DrummerEngine::processBlock(const float* audioInL,
             internalPpq_ += blockBeats;
         }
 
-        const double endPpq = startPpq + blockBeats;
-        lastBlockEndPpq_ = endPpq;
+        // The hits from `playFrom` up to `playTo` belong to this block: those whose nearest sample is
+        // in it. A start that the host rounded to just behind the beat keeps its downbeat that way,
+        // and a loop that ends between two samples does not strike it twice. Otherwise go on from the
+        // end of the last block, not from the host's position: rounding, a tempo change or a block
+        // the host split makes the two differ, and a hit in between would play twice or never.
+        const double endPpq   = startPpq + blockBeats;
+        const double playFrom = jumped ? startPpq - 0.5 * beatsPerSample : lastBlockEndPpq_;
+        const double playTo   = endPpq - 0.5 * beatsPerSample;
+        lastBlockEndPpq_ = std::max(playFrom, playTo);
+        browsing_        = false;
+        swirlBeat        = startPpq;
+        auto sampleAt = [&](double beat) noexcept {
+            return static_cast<int>(std::llround(std::clamp((beat - startPpq) / beatsPerSample,
+                                                            0.0, static_cast<double>(numSamples - 1))));
+        };
+        for (auto& off : pendingNoteOffs_)
+        {
+            if (off.active && off.onBeat && jumped)
+            {
+                midiOut.addNoteOff(10, off.note, 0);
+                off.active = false;
+            }
+        }
+        // Where a note ends in this block, or `latest` if it goes on beyond that.
+        auto endOf = [&](const PendingNoteOff& off, int latest) noexcept {
+            const int end = !off.onBeat ? off.samplesRemaining : off.beat < endPpq ? sampleAt(off.beat) : numSamples;
+            return std::clamp(end, 0, latest);
+        };
 
-        const double barLen = 4.0;
-        const int firstBar = static_cast<int>(std::floor(startPpq / barLen));
-        const int lastBar  = static_cast<int>(std::floor(std::max(startPpq, endPpq - 1e-9) / barLen));
+        const double barLen  = 4.0;
+        const double songPos = std::max(0.0, jumped ? playFrom + beatsPerSample : playFrom);
+        const int firstBar = static_cast<int>(std::floor(songPos / barLen));
+        const int lastBar  = std::max(firstBar, static_cast<int>(std::ceil(playTo / barLen)) - 1); // begins before playTo
         const int noteDurSamples = std::max(32, static_cast<int>(0.05 * sampleRate_));
         const KitKeymap keymap = sampler_.keymap();
 
@@ -920,6 +1141,7 @@ void DrummerEngine::processBlock(const float* audioInL,
         {
             ensureBarComposed(barIdx, bpm);
             const double barStartPpq = static_cast<double>(barIdx) * barLen;
+            const Limb   leadHand    = drummers_.get(currentBar_.drummerIndex).leftHanded ? Limb::LeftHand : Limb::RightHand;
 
             for (int i = 0; i < currentBar_.count; ++i)
             {
@@ -927,56 +1149,78 @@ void DrummerEngine::processBlock(const float* audioInL,
                 if (ev.muted)
                     continue;
                 const double absBeat = barStartPpq + ev.playedBeat;
-                if (absBeat >= startPpq && absBeat < endPpq)
+                const double absEnd  = absBeat + static_cast<double>(ev.lengthBeats);
+                const bool   stirs   = isSustained(ev.piece);
+                if (stirs && absBeat < endPpq && absEnd > playFrom && swirlCount < static_cast<int>(swirls.size()))
                 {
-                    const int sampleOffset = std::clamp(
-                        static_cast<int>(std::llround((absBeat - startPpq) / beatsPerSample)),
-                        0, numSamples - 1);
+                    swirls[static_cast<size_t>(swirlCount++)] = { absBeat, absEnd, ev.velocity };
+                    raise(limbEnergy_[static_cast<size_t>(ev.limb)], ev.velocity);
+                }
 
-                    // Emit MIDI note-on (channel 10) + sample-accurate note-off
-                    // (emitting inside the current block when it fits, otherwise
-                    // carrying only the remaining samples into the next block).
+                // Whoever records the MIDI wants to hear of a swirl that playback started in the middle of.
+                const bool begins   = absBeat >= playFrom && absBeat < playTo;
+                const bool underWay = stirs && jumped && absBeat < playFrom && absEnd > playFrom;
+                if (begins || underWay)
+                {
+                    const int sampleOffset = sampleAt(absBeat);
+
+                    // Emit MIDI note-on (channel 10). Its note-off follows below, or here if the same
+                    // drum sounds again first: whoever plays the MIDI knows the two only by their
+                    // pitch, and the end of the first would cut off the second.
                     const uint8_t midiNote = pieceToMidiNote(ev.piece, keymap);
                     const uint8_t midiVel = static_cast<uint8_t>(std::clamp(
                         static_cast<int>(std::lround(ev.velocity * 127.0f)), 1, 127));
+                    PendingNoteOff* free = nullptr;
+                    for (auto& slot : pendingNoteOffs_)
+                    {
+                        if (slot.active && slot.note == midiNote)
+                        {
+                            midiOut.addNoteOff(10, midiNote, endOf(slot, sampleOffset));
+                            slot.active = false;
+                        }
+                        if (!slot.active && free == nullptr)
+                            free = &slot;
+                    }
                     midiOut.addNoteOn(10, midiNote, midiVel, sampleOffset);
 
-                    const int offOffsetInBlock = sampleOffset + noteDurSamples;
-                    if (offOffsetInBlock < numSamples)
+                    if (free != nullptr) // there are more slots than drums
                     {
-                        midiOut.addNoteOff(10, midiNote, offOffsetInBlock);
-                    }
-                    else
-                    {
-                        for (auto& off : pendingNoteOffs_)
-                        {
-                            if (!off.active)
-                            {
-                                off.active = true;
-                                off.note = midiNote;
-                                off.samplesRemaining = offOffsetInBlock - numSamples;
-                                break;
-                            }
-                        }
+                        free->active           = true;
+                        free->note             = midiNote;
+                        free->onBeat           = ev.lengthBeats > 0.0f;
+                        free->beat             = std::max(absEnd - kNoteGapBeats, absBeat + 0.5 * ev.lengthBeats);
+                        free->samplesRemaining = sampleOffset + noteDurSamples;
                     }
 
-                    // Trigger built-in SFZ / 4x-RR Drum Sampler directly with limb info!
-                    sampler_.triggerHit(ev.piece, ev.velocity, ev.limb, sampleOffset);
+                    // Trigger built-in SFZ / 4x-RR Drum Sampler directly with limb info! A swirl
+                    // is no hit: the spans above carry it.
+                    if (!stirs)
+                        sampler_.triggerHit(ev.piece, ev.velocity, ev.limb, sampleOffset,
+                                            static_cast<float>(ev.lengthBeats * 60.0 / bpm), ev.limb != leadHand);
 
                     // Push 3D Kit strike impulse & limb activity telemetry.
-                    const auto pIdx = static_cast<size_t>(ev.piece);
-                    const auto lIdx = static_cast<size_t>(ev.limb);
-                    pieceEnergy_[pIdx].store(std::max(ev.velocity, pieceEnergy_[pIdx].load(std::memory_order_relaxed)),
-                                             std::memory_order_relaxed);
-                    limbEnergy_[lIdx].store(std::max(ev.velocity, limbEnergy_[lIdx].load(std::memory_order_relaxed)),
-                                            std::memory_order_relaxed);
+                    raise(pieceEnergy_[static_cast<size_t>(ev.piece)], ev.velocity);
+                    if (!ev.overdub)
+                        raise(limbEnergy_[static_cast<size_t>(ev.limb)], ev.velocity);
                 }
             }
         }
 
-        const double curBeatInBar = std::fmod(std::max(0.0, startPpq), barLen);
+        // Notes that end in this block (keeps DAW MIDI monitor/samplers cleanly closed).
+        for (auto& off : pendingNoteOffs_)
+        {
+            if (!off.active)
+                continue;
+            if (const int end = endOf(off, numSamples); end < numSamples)
+            {
+                midiOut.addNoteOff(10, off.note, end);
+                off.active = false;
+            }
+            off.samplesRemaining -= numSamples;
+        }
+
         telBar_.store(firstBar, std::memory_order_relaxed);
-        telBeatInBar_.store(curBeatInBar, std::memory_order_relaxed);
+        telBeatInBar_.store(std::fmod(songPos, barLen), std::memory_order_relaxed);
     }
     else
     {
@@ -992,19 +1236,59 @@ void DrummerEngine::processBlock(const float* audioInL,
                 }
             }
         }
-        // Keep preview bar freshly composed if user edits parameters while stopped.
-        ensureBarComposed(std::max(0, composedBarIndex_), bpm);
+        // Keep the bar on display fresh when parameters change while stopped, and show the one under
+        // the host's playhead once that has moved.
+        int bar = std::max(0, composedBarIndex_);
+        const double playhead = std::max(0.0, hostPpqPosition);
+        if (std::abs(playhead - idleHostPpq_) > 1e-6)
+        {
+            idleHostPpq_ = playhead;
+            browsing_    = true;
+            bar = static_cast<int>(std::floor(playhead / 4.0));
+            telBar_.store(bar, std::memory_order_relaxed);
+            telBeatInBar_.store(std::fmod(playhead, 4.0), std::memory_order_relaxed);
+        }
+        if (heard_.generation() != heardGeneration_)
+            barDirty_ = true; // show what the kick makes of it
+        ensureBarComposed(bar, bpm, !browsing_); // LiveLoop holds what was played, not what was looked at
+        idleBeat_ += blockBeats;
     }
     wasPlaying_ = isPlaying;
 
-    // 4. Decay 3D kit piece & limb visual strike telemetry smoothly.
+    const auto addSwirl = [&](const HeldSwirl& swirl) noexcept {
+        SwirlSpan span{ swirlBeat - 1.0, swirlBeat + blockBeats + 1.0, swirl.level };
+        if (swirl.from >= 0)
+            span.from = swirlBeat + swirl.from * beatsPerSample;
+        if (swirl.to >= 0)
+            span.to = swirlBeat + swirl.to * beatsPerSample;
+        if (swirlCount < static_cast<int>(swirls.size()))
+            swirls[static_cast<size_t>(swirlCount++)] = span;
+    };
+    for (int i = 0; i < endedSwirlCount_; ++i)
+        addSwirl(endedSwirls_[static_cast<size_t>(i)]);
+    endedSwirlCount_ = 0;
+    if (heldSwirl_.held)
+        addSwirl(heldSwirl_);
+    heldSwirl_.from = -1;
+
+    // 3. Decay 3D kit piece & limb visual strike telemetry smoothly.
     const float visDecay = std::exp(-static_cast<float>(numSamples) / (0.14f * static_cast<float>(sampleRate_)));
     for (auto& e : pieceEnergy_)
         e.store(e.load(std::memory_order_relaxed) * visDecay, std::memory_order_relaxed);
     for (auto& l : limbEnergy_)
         l.store(l.load(std::memory_order_relaxed) * visDecay, std::memory_order_relaxed);
+    float stirring = 0.0f;
+    for (int i = 0; i < swirlCount; ++i)
+    {
+        const auto& span = swirls[static_cast<size_t>(i)];
+        if (span.from < swirlBeat + blockBeats && span.to > swirlBeat)
+            stirring = std::max(stirring, span.level);
+    }
+    pieceEnergy_[static_cast<size_t>(DrumPiece::BrushSwirl)].store(stirring, std::memory_order_relaxed);
+    const double turns = swirlBeat / swirlTurnBeats(bpm);
+    telSwirlTurn_.store(static_cast<float>(turns - std::floor(turns)), std::memory_order_relaxed);
 
-    // 5. Render SFZ / Fallback Sampler into 8 stereo scratch buses -> 8-Bus DrumMixer -> 16 plugin outputs!
+    // 4. Render SFZ / Fallback Sampler into 8 stereo scratch buses -> 8-Bus DrumMixer -> 16 plugin outputs!
     //    If host delivers a larger block than prepare(), chunk cleanly so scratch never overflows.
     int rendered = 0;
     while (rendered < numSamples)
@@ -1021,6 +1305,14 @@ void DrummerEngine::processBlock(const float* audioInL,
             oL[b] = outL[b] + rendered;
             oR[b] = outR[b] + rendered;
         }
+        const double chunkBeat = swirlBeat + rendered * beatsPerSample;
+        const double chunkEnd  = chunkBeat + chunk * beatsPerSample;
+        std::array<SwirlSpan, BrushKit::kMaxSpans> heard{};
+        int heardCount = 0;
+        for (int i = 0; i < swirlCount && heardCount < BrushKit::kMaxSpans; ++i)
+            if (swirls[static_cast<size_t>(i)].from < chunkEnd && swirls[static_cast<size_t>(i)].to > chunkBeat)
+                heard[static_cast<size_t>(heardCount++)] = swirls[static_cast<size_t>(i)];
+        sampler_.setSwirl(heard.data(), heardCount, chunkBeat, beatsPerSample);
         sampler_.renderBlock(sL, sR, chunk);
         mixer_.process(sL, sR, oL, oR, chunk, bpm);
         rendered += chunk;
@@ -1035,10 +1327,7 @@ void DrummerEngine::processBlock(const float* audioInL,
     telPartTotalBars_.store(currentArrDec_.partTotalBars, std::memory_order_relaxed);
     telLiveLoopActive_.store(liveLoop_.isActive(), std::memory_order_relaxed);
     telLiveLoopBars_.store(liveLoop_.lengthBars(), std::memory_order_relaxed);
-    const auto& followAnalysis = audioAnalyzer_.getAnalysis();
-    telFollowActive_.store(followEnabled && (followAnalysis.isActive || followController_.getExtractedGroove().isValid),
-                           std::memory_order_relaxed);
-    telFollowEnergy_.store(followAnalysis.smoothedEnergy, std::memory_order_relaxed);
+    telHearsTrack_.store(listener_.hears(), std::memory_order_relaxed);
 
     // Emit events in ascending sample-offset order: pending note-offs from the
     // previous block are appended before newly generated note-ons earlier in this
@@ -1060,12 +1349,10 @@ EngineTelemetrySnapshot DrummerEngine::getTelemetry() const noexcept
     s.partTotalBars    = telPartTotalBars_.load(std::memory_order_relaxed);
     s.liveLoopActive   = telLiveLoopActive_.load(std::memory_order_relaxed);
     s.liveLoopBars     = telLiveLoopBars_.load(std::memory_order_relaxed);
-    s.followActive     = telFollowActive_.load(std::memory_order_relaxed);
-    s.followEnergy     = telFollowEnergy_.load(std::memory_order_relaxed);
-    const int styleOv  = activeStyleOverride_.load(std::memory_order_relaxed);
-    const int drumOv   = activeDrummerOverride_.load(std::memory_order_relaxed);
-    s.styleIndex       = (styleOv >= 0) ? styleOv : static_cast<int>(getParameter(PARAM_STYLE) + 0.5f);
-    s.drummerIndex     = (drumOv >= 0)  ? drumOv  : static_cast<int>(getParameter(PARAM_DRUMMER) + 0.5f);
+    s.hearsTrack       = telHearsTrack_.load(std::memory_order_relaxed);
+    s.swirlTurn        = telSwirlTurn_.load(std::memory_order_relaxed);
+    s.styleIndex       = styleInUse();
+    s.drummerIndex     = drummerInUse();
     s.sectionIndex     = static_cast<int>(getParameter(PARAM_SECTION) + 0.5f);
     s.droppedConflicts = telDroppedConflicts_.load(std::memory_order_relaxed);
     s.reassignedLimbs  = telReassignedLimbs_.load(std::memory_order_relaxed);
@@ -1116,9 +1403,49 @@ std::vector<uint8_t> DrummerEngine::exportArrangementMidi() const
 {
     const auto arrCopy = getArrangerSnapshot();
     const double bpm = telBpm_.load(std::memory_order_relaxed);
-    const auto baseCtx = buildExportBaseContext(bpm);
     return MidiFileWriter::exportArrangement(arrCopy, composer_, styles_, drummers_,
-                                             feelEngine_, baseCtx, sampler_.keymap());
+                                             feelEngine_, buildBaseContext(bpm), sampler_.keymap());
+}
+
+std::vector<ComposedBar> DrummerEngine::composeBars(int firstBar, int bars, const CompositionContext& globals,
+                                                    const UserBarEditSet* edits) const
+{
+    const auto arranger   = getArrangerSnapshot();
+    const bool arrangerOn = getParameter(PARAM_ARRANGER_ENABLED) >= 0.5f && arranger.partCount() > 0;
+    return MidiFileWriter::composeBars(arrangerOn ? &arranger : nullptr, firstBar, bars, composer_, styles_,
+                                       drummers_, feelEngine_, globals, edits);
+}
+
+std::vector<ComposedBar> DrummerEngine::composeRegion(const SessionRegionPlan& plan) const
+{
+    const auto edits = getUserEditsSnapshot();
+    return composeBars(plan.firstBar, plan.bars, buildBaseContext(telBpm_.load(std::memory_order_relaxed)),
+                       edits.count > 0 ? &edits : nullptr);
+}
+
+std::vector<uint8_t> DrummerEngine::exportRegionMidi(int barIndex) const
+{
+    return MidiFileWriter::buildSmfFromBars(composeRegion(getSessionRegionPlan(barIndex)),
+                                            std::clamp(telBpm_.load(std::memory_order_relaxed), 30.0, 300.0),
+                                            sampler_.keymap(), "GrooveMind Region");
+}
+
+ComposedBar DrummerEngine::previewPattern(int barIndex, uint32_t paramIndex, int choice) const
+{
+    CompositionContext globals = buildBaseContext(telBpm_.load(std::memory_order_relaxed));
+    globals.session.enabled   = true;
+    globals.session.autoFills = false;
+    switch (paramIndex)
+    {
+        case PARAM_KICK_SNARE_PATTERN:
+            globals.session.kickSnarePattern = choice;
+            globals.session.manualPattern    = false;
+            break;
+        case PARAM_TIMEKEEPER_PATTERN: globals.session.timekeeperPattern = choice; break;
+        case PARAM_PERCUSSION:         globals.session.percussion = static_cast<PercussionPattern>(choice); break;
+        default: break;
+    }
+    return composeBars(std::max(0, barIndex), 1, globals, nullptr).front();
 }
 
 namespace
@@ -1192,6 +1519,75 @@ bool readStrictDouble(const JsonValue& obj, std::string_view key, double minV, d
     out = std::clamp(d, minV, maxV);
     return true;
 }
+
+std::string stepMaskToHex(uint64_t mask)
+{
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(mask));
+    return buf;
+}
+
+bool readStepMask(const JsonValue& obj, std::string_view key, uint64_t& out)
+{
+    if (!obj.has(key) || !obj.get(key).isString())
+        return false;
+    const std::string hex = obj.get(key).asString();
+    if (hex.size() != 16)
+        return false;
+    uint64_t mask = 0;
+    for (const char c : hex)
+    {
+        const int digit = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (digit < 0)
+            return false;
+        mask = (mask << 4) | static_cast<uint64_t>(digit);
+    }
+    out = mask;
+    return true;
+}
+
+// The onsets of a bar in playing order, tick and level with two hex digits each.
+std::string heardBarToHex(const HeardBar& bar)
+{
+    std::string hex;
+    char buf[5];
+    for (size_t t = 0; t < bar.level.size(); ++t)
+    {
+        if (bar.level[t] == 0)
+            continue;
+        std::snprintf(buf, sizeof(buf), "%02x%02x", static_cast<unsigned>(t), static_cast<unsigned>(bar.level[t]));
+        hex += buf;
+    }
+    return hex;
+}
+
+bool readHeardBar(const std::string& hex, HeardBar& out)
+{
+    if (hex.size() % 4 != 0 || hex.size() > 4 * out.level.size())
+        return false;
+    auto byteAt = [&hex](size_t at) noexcept {
+        int value = 0;
+        for (size_t i = at; i < at + 2; ++i)
+        {
+            const char c     = hex[i];
+            const int  digit = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+            if (digit < 0)
+                return -1;
+            value = value * 16 + digit;
+        }
+        return value;
+    };
+    int before = -1;
+    for (size_t at = 0; at < hex.size(); at += 4)
+    {
+        const int tick = byteAt(at), level = byteAt(at + 2);
+        if (tick <= before || tick >= HeardBar::kTicks || level < 1)
+            return false;
+        out.level[static_cast<size_t>(tick)] = static_cast<uint8_t>(level);
+        before = tick;
+    }
+    return true;
+}
 } // namespace
 
 std::string DrummerEngine::serializeWorkstationStateJson() const
@@ -1215,11 +1611,18 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
     oss << "{\"version\":1";
     oss << ",\"style_override_id\":"; appendJsonEscapedString(oss, styleOvId);
     oss << ",\"drummer_override_id\":"; appendJsonEscapedString(oss, drumOvId);
+    // What lies under them, to tell a host that restores the parameters from someone who chooses.
+    if (!styleOvId.empty())
+        oss << ",\"style_param\":" << static_cast<int>(getParameter(PARAM_STYLE) + 0.5f);
+    if (!drumOvId.empty())
+        oss << ",\"drummer_param\":" << static_cast<int>(getParameter(PARAM_DRUMMER) + 0.5f);
     oss << ",\"layers\":{\"groove\":" << (enableGrooveLayer_.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"accent\":" << (enableAccentLayer_.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"fill\":"   << (enableFillLayer_.load(std::memory_order_relaxed)   ? "true" : "false") << "}";
 
-    oss << ",\"feel\":{\"timing_var\":" << timingVariation_.load(std::memory_order_relaxed)
+    // Humanize was not a parameter once. It stays in here, so that projects from before it was one keep
+    // theirs, and earlier builds read new ones.
+    oss << ",\"feel\":{\"timing_var\":" << getParameter(PARAM_HUMANIZE)
         << ",\"power_var\":" << powerVariation_.load(std::memory_order_relaxed)
         << ",\"pocket_ms\":[";
     for (int f = 0; f < kNumDrumFamilies; ++f)
@@ -1228,6 +1631,26 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
         oss << pocketTrimMs_[static_cast<size_t>(f)].load(std::memory_order_relaxed);
     }
     oss << "]}";
+
+    // Session player: the seeds make a take repeatable; step masks do not fit a JSON number.
+    const ManualPattern manual = manualPattern();
+    oss << ",\"session\":{\"groove_seed\":" << (variationSeed_.load(std::memory_order_relaxed) & 0x7FFFFFFFu)
+        << ",\"fill_seed\":" << (fillSeed_.load(std::memory_order_relaxed) & 0x7FFFFFFFu)
+        << ",\"manual_bars\":" << manual.bars
+        << ",\"manual_kick\":\"" << stepMaskToHex(manual.kick)
+        << "\",\"manual_snare\":\"" << stepMaskToHex(manual.snare) << "\"}";
+
+    // The followed track, so that nobody has to play the song again to get the same part.
+    bool firstHeard = true;
+    for (int b = 0; b < HeardTrack::kMaxBars; ++b)
+    {
+        if (!heard_.heard(b))
+            continue;
+        oss << (firstHeard ? ",\"heard\":[" : ",") << "{\"bar\":" << b << ",\"on\":\"" << heardBarToHex(heard_.bar(b)) << "\"}";
+        firstHeard = false;
+    }
+    if (!firstHeard)
+        oss << ']';
 
     // Arranger
     oss << ",\"arranger\":{\"loop_song\":" << (arr.isLoopingSong() ? "true" : "false") << ",\"parts\":[";
@@ -1241,7 +1664,8 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
             << ",\"c\":" << p.complexityOverride
             << ",\"l\":" << p.loudnessOverride
             << ",\"tf\":" << (p.transitionFill ? "true" : "false")
-            << ",\"tfb\":" << p.transitionFillBeats
+            << ",\"tfb\":" << std::max(1, p.transitionFillBeats) // 0.2.0 knows no automatic length
+            << (p.transitionFillBeats == 0 ? ",\"tfa\":true" : "")
             << ",\"tfi\":" << p.transitionIntensity
             << ",\"rfe\":" << p.repetitionFillEvery
             << ",\"rfb\":" << p.repetitionFillBeats
@@ -1300,7 +1724,12 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
                 << ",\"ly\":" << static_cast<int>(ev.layer)
                 << ",\"st\":" << static_cast<int>(ev.stepIndex)
                 << ",\"fl\":" << (ev.flam ? "true" : "false")
-                << ",\"m\":"  << (ev.muted ? "true" : "false") << "}";
+                << ",\"ln\":" << ev.lengthBeats
+                << ",\"m\":"  << (ev.muted ? "true" : "false")
+                << (ev.overdub  ? ",\"od\":true" : "")
+                << (ev.anchor   ? ",\"an\":true" : "") // what the hands and feet may do with it when it is
+                << (ev.keepHand ? ",\"kh\":true" : "") // played again
+                << (ev.asPlayed ? ",\"ap\":true" : "") << '}';
         }
         oss << "]}";
     }
@@ -1336,17 +1765,23 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
         << ",\"pp\":" << ds.pingPong << "}}";
 
     // 128-CC MIDI Controller Map
+    // Targets that 0.2.0 does not know go into a list of their own, which it passes over: it can still
+    // open the project then.
+    auto writeCcs = [&](int from, int to) {
+        bool first = true;
+        for (int cc = 0; cc < 128; ++cc)
+        {
+            const int tgt = static_cast<int>(midiMap_.targetForCc(static_cast<uint8_t>(cc)));
+            if (tgt < from || tgt >= to)
+                continue;
+            oss << (first ? "" : ",") << "{\"cc\":" << cc << ",\"t\":" << tgt << "}";
+            first = false;
+        }
+    };
     oss << ",\"midi_map\":[";
-    bool firstCc = true;
-    for (int cc = 0; cc < 128; ++cc)
-    {
-        const auto tgt = midiMap_.targetForCc(static_cast<uint8_t>(cc));
-        if (tgt == MidiControlTarget::None)
-            continue;
-        if (!firstCc) oss << ',';
-        firstCc = false;
-        oss << "{\"cc\":" << cc << ",\"t\":" << static_cast<int>(tgt) << "}";
-    }
+    writeCcs(0, kNumFirstMidiTargets);
+    oss << "],\"midi_map_more\":[";
+    writeCcs(kNumFirstMidiTargets, kNumMidiTargets);
     oss << "]}";
 
     return oss.str();
@@ -1382,6 +1817,11 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
         if (!v.asString().empty())
             tmpDrumOv = drummers_.findById(v.asString());
     }
+    int tmpStyleParam = -1, tmpDrumParam = -1; // not noted in older projects
+    if (root.has("style_param") && !readStrictInt(root, "style_param", 0, kNumStyles - 1, tmpStyleParam))
+        return false;
+    if (root.has("drummer_param") && !readStrictInt(root, "drummer_param", 0, kNumDrummers - 1, tmpDrumParam))
+        return false;
 
     bool tmpGroove = true, tmpAccent = true, tmpFill = true;
     if (!root.has("layers") || !root.get("layers").isObject()) return false;
@@ -1410,6 +1850,39 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
             const double d = arr[f].asDouble();
             if (d < -25.1 || d > 25.1) return false;
             tmpPocket[f] = std::clamp(static_cast<float>(d), -25.0f, 25.0f);
+        }
+    }
+
+    // Session player. 0.2.0 had none: its projects begin with the first take.
+    int tmpGrooveSeed = 1, tmpFillSeed = 1;
+    ManualPattern tmpManual{};
+    if (root.has("session"))
+    {
+        if (!root.get("session").isObject()) return false;
+        const auto& so = root.get("session");
+        if (!readStrictInt(so, "groove_seed", 0, 0x7FFFFFFF, tmpGrooveSeed)
+            || !readStrictInt(so, "fill_seed",   0, 0x7FFFFFFF, tmpFillSeed)
+            || !readStrictInt(so, "manual_bars", 1, ManualPattern::kMaxBars, tmpManual.bars)
+            || !readStepMask(so, "manual_kick",  tmpManual.kick)
+            || !readStepMask(so, "manual_snare", tmpManual.snare))
+            return false;
+    }
+
+    // Followed track
+    std::vector<std::pair<int, HeardBar>> tmpHeard;
+    if (root.has("heard"))
+    {
+        if (!root.get("heard").isArray()) return false;
+        for (const auto& item : root.get("heard").asArray())
+        {
+            int      bar = 0;
+            HeardBar heard{};
+            if (!item.isObject()
+                || !readStrictInt(item, "bar", tmpHeard.empty() ? 0 : tmpHeard.back().first + 1, HeardTrack::kMaxBars - 1, bar)
+                || !item.has("on") || !item.get("on").isString()
+                || !readHeardBar(item.get("on").asString(), heard))
+                return false;
+            tmpHeard.emplace_back(bar, heard);
         }
     }
 
@@ -1446,6 +1919,10 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
                 || !readStrictInt(pa[i],   "rfb", 1, 4,      p.repetitionFillBeats)
                 || !readStrictFloat(pa[i], "rfi", 0.0f, 1.0f, p.repetitionIntensity))
                 return false;
+            bool autoLength = false;
+            if (pa[i].has("tfa") && !readStrictBool(pa[i], "tfa", autoLength)) return false;
+            if (autoLength)
+                p.transitionFillBeats = 0;
             if (i == 0)
                 freshArr.part(0) = p;
             else if (!freshArr.addPart(p))
@@ -1530,7 +2007,12 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
                     || !readStrictInt(ej, "ly", 0, 3, ly)
                     || !readStrictInt(ej, "st", 0, 31, st)
                     || !readStrictBool(ej, "fl", ev.flam)
-                    || !readStrictBool(ej, "m", ev.muted))
+                    || !readStrictBool(ej, "m", ev.muted)
+                    || (ej.has("ln") && !readStrictFloat(ej, "ln", 0.0f, 16.0f, ev.lengthBeats))
+                    || (ej.has("od") && !readStrictBool(ej, "od", ev.overdub))
+                    || (ej.has("an") && !readStrictBool(ej, "an", ev.anchor))
+                    || (ej.has("kh") && !readStrictBool(ej, "kh", ev.keepHand))
+                    || (ej.has("ap") && !readStrictBool(ej, "ap", ev.asPlayed)))
                     return false;
                 ev.piece     = static_cast<DrumPiece>(p);
                 ev.limb      = static_cast<Limb>(l);
@@ -1587,9 +2069,12 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
     // MIDI Controller Map
     std::array<int16_t, 128> tmpCcMap{};
     tmpCcMap.fill(static_cast<int16_t>(MidiControlTarget::None));
-    if (!root.has("midi_map") || !root.get("midi_map").isArray()) return false;
+    if (!root.has("midi_map")) return false;
+    for (const char* list : { "midi_map", "midi_map_more" })
     {
-        const auto& ma = root.get("midi_map").asArray();
+        if (!root.has(list)) continue;
+        if (!root.get(list).isArray()) return false;
+        const auto& ma = root.get(list).asArray();
         if (ma.size() > 128) return false;
         for (const auto& item : ma)
         {
@@ -1605,13 +2090,28 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
     // 2. All fields validated cleanly — commit atomically in one pass!
     activeStyleOverride_.store(tmpStyleOv, std::memory_order_relaxed);
     activeDrummerOverride_.store(tmpDrumOv, std::memory_order_relaxed);
+    if (tmpStyleParam >= 0)
+        params_[PARAM_STYLE].store(static_cast<float>(tmpStyleParam), std::memory_order_relaxed);
+    if (tmpDrumParam >= 0)
+        params_[PARAM_DRUMMER].store(static_cast<float>(tmpDrumParam), std::memory_order_relaxed);
+    styleValueDue_.store(tmpStyleOv >= 0 && tmpStyleParam < 0, std::memory_order_relaxed);
+    drummerValueDue_.store(tmpDrumOv >= 0 && tmpDrumParam < 0, std::memory_order_relaxed);
     enableGrooveLayer_.store(tmpGroove, std::memory_order_relaxed);
     enableAccentLayer_.store(tmpAccent, std::memory_order_relaxed);
     enableFillLayer_.store(tmpFill, std::memory_order_relaxed);
-    timingVariation_.store(tmpTimingVar, std::memory_order_relaxed);
+    params_[PARAM_HUMANIZE].store(normalizeParamValue(PARAM_HUMANIZE, tmpTimingVar), std::memory_order_relaxed);
     powerVariation_.store(tmpPowerVar, std::memory_order_relaxed);
     for (int f = 0; f < kNumDrumFamilies; ++f)
         pocketTrimMs_[static_cast<size_t>(f)].store(tmpPocket[static_cast<size_t>(f)], std::memory_order_relaxed);
+    variationSeed_.store(static_cast<uint32_t>(tmpGrooveSeed), std::memory_order_relaxed);
+    fillSeed_.store(static_cast<uint32_t>(tmpFillSeed), std::memory_order_relaxed);
+    manualKick_.store(tmpManual.kick, std::memory_order_relaxed);
+    manualSnare_.store(tmpManual.snare, std::memory_order_relaxed);
+    setManualBars(tmpManual.bars);
+    rewriteHeard([&] {
+        for (const auto& [bar, heard] : tmpHeard)
+            heard_.store(bar, heard);
+    });
 
     for (int b = 0; b < kNumMixerBuses; ++b)
     {

@@ -7,9 +7,11 @@
 // MIDI in/out, dusk-fizz SFZ drum sampler, procedural drummer engine, zero JUCE).
 
 #include "DafPlugin.hpp"
+#include "DafPluginUtils.hpp"
 #include "GrooveMindAccess.hpp"
 #include "GrooveMindVersion.hpp"
 
+#include "CycleTracker.hpp"
 #include "DrummerEngine.hpp"
 #include "DuskDenormals.hpp"
 #include "GrooveMindParams.hpp"
@@ -22,6 +24,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -117,14 +120,14 @@ public:
 
 protected:
     const char* getLabel() const noexcept override       { return "GrooveMind"; }
-    const char* getDescription() const noexcept override { return "Procedural 4-limb virtual drummer, 3D kit, arranger, 8-bus mixer & SFZ drum workstation"; }
+    const char* getDescription() const noexcept override { return "Procedural 4-limb virtual drummer, 3D kit, arranger, 8-bus mixer and SFZ drum workstation"; }
     const char* getMaker() const noexcept override       { return "Dusk Audio"; }
     const char* getHomePage() const noexcept override    { return "https://dusk-audio.github.io/plugins/groovemind"; }
     const char* getLicense() const noexcept override     { return "GPL-3.0-or-later"; }
     uint32_t    getVersion() const noexcept override     { return d_version(GM_VERSION_MAJOR, GM_VERSION_MINOR, GM_VERSION_PATCH); }
     int64_t     getUniqueId() const noexcept override    { return d_cconst('G', 'r', 'v', 'm'); }
 
-    // 8 named stereo output buses (groupId 0..7) + 1 stereo Follow Mode input bus (groupId 8).
+    // 8 named stereo output buses (groupId 0..7) + 1 stereo side chain for the track to follow (groupId 8).
     void initAudioPort(bool input, uint32_t index, AudioPort& port) override
     {
         if (input)
@@ -196,7 +199,7 @@ protected:
             return;
 
         const ParamSpec& spec = kParamSpecs[index];
-        parameter.hints      = kParameterIsAutomatable;
+        parameter.hints      = kParameterIsAutomatable | (isRetiredParam(index) ? kParameterIsHidden : 0u);
         parameter.name       = spec.name;
         parameter.shortName  = spec.name;
         parameter.symbol     = spec.symbol;
@@ -232,6 +235,26 @@ protected:
     float getParameterValue(uint32_t index) const override
     {
         return engine_.getParameter(index);
+    }
+
+    // Menus and switches read as names in the host too. Audio Units learn them no other way.
+    bool hasCustomParameterText(uint32_t index) const override
+    {
+        return paramValueName(index, 0.0f) != nullptr;
+    }
+
+    bool getParameterValueText(uint32_t index, float value, char* text, uint32_t size) const override
+    {
+        const char* const name = std::isfinite(value) ? paramValueName(index, value) : nullptr;
+        if (name == nullptr || text == nullptr || std::strlen(name) >= size)
+            return false;
+        std::memcpy(text, name, std::strlen(name) + 1);
+        return true;
+    }
+
+    bool getParameterValueFromText(uint32_t index, const char* text, float& value) const override
+    {
+        return paramValueFromName(index, text, value);
     }
 
     void setParameterValue(uint32_t index, float value) override
@@ -331,17 +354,20 @@ protected:
 
     void activate() override
     {
-        engine_.reset();
+        reset();
+        // A host that renders at once gets the right drums from the first beat.
+        engine_.settleKit(std::chrono::seconds(10));
     }
 
     void deactivate() override
     {
-        engine_.reset();
+        reset();
     }
 
     void reset() override
     {
         engine_.reset();
+        cycle_ = CycleTracker{};
     }
 
     void run(const float** inputs, float** outputs, uint32_t frames,
@@ -368,8 +394,10 @@ protected:
             const double beatsPerBar  = (tp.bbt.beatsPerBar > 0.0f) ? static_cast<double>(tp.bbt.beatsPerBar) : 4.0;
             const double beatType     = (tp.bbt.beatType    > 0.0f) ? static_cast<double>(tp.bbt.beatType)    : 4.0;
             const double quarterScale = 4.0 / beatType;
-            const double barIndex     = std::max(0.0, static_cast<double>(tp.bbt.bar - 1));
-            const double beatInBar    = std::max(0.0, static_cast<double>(tp.bbt.beat - 1))
+            // Before bar 1 the host counts down from there: bar, beat and tick may be zero or
+            // negative, and only their unclamped sum is the position.
+            const double barIndex     = static_cast<double>(tp.bbt.bar) - 1.0;
+            const double beatInBar    = static_cast<double>(tp.bbt.beat) - 1.0
                                       + (tp.bbt.ticksPerBeat > 0.0 ? (tp.bbt.tick / tp.bbt.ticksPerBeat) : 0.0);
             ppq = (barIndex * beatsPerBar + beatInBar) * quarterScale;
             fallbackPlaying_ = false;
@@ -418,14 +446,21 @@ protected:
         // 2. Process in slices <= min(preparedBlockSize_, kFallbackFrames) so
         //    both incoming MIDI and procedural hits stay strictly within the prepared
         //    sampler block size and null output pointers never overflow fallbackSilent_.
+        //    A slice also ends where the host's cycle does.
         const uint32_t kMaxChunk = std::max<uint32_t>(
             64u,
             std::min<uint32_t>(preparedBlockSize_.load(std::memory_order_acquire),
                                kFallbackFrames));
+        cycle_.beginBlock(hostPlaying, ppq, static_cast<int>(frames), bpm / (60.0 * sr));
+        // DAF's Audio Unit has no input buffers of its own while no side chain is chosen. It passes
+        // the output buffers instead, and the drummer would follow what they still hold: its own playing.
+        const bool sideChain = inputs != nullptr
+                            && !(isAudioUnit_ && outputs != nullptr && inputs[0] == outputs[0]);
         uint32_t offset = 0;
         while (offset < frames)
         {
-            const uint32_t chunk = std::min<uint32_t>(frames - offset, kMaxChunk);
+            const auto     slice = cycle_.slice(static_cast<int>(offset), static_cast<int>(std::min<uint32_t>(frames - offset, kMaxChunk)));
+            const uint32_t chunk = static_cast<uint32_t>(slice.frames);
             const uint32_t end   = offset + chunk;
 
             // Dispatch incoming MIDI events falling within this slice.
@@ -442,9 +477,10 @@ protected:
                 const uint8_t d1     = ev.data[1] & 0x7Fu;
                 const uint8_t d2     = (ev.size >= 3) ? (ev.data[2] & 0x7Fu) : 0u;
 
-                if (status == 0x90u && d2 > 0)
+                if (status == 0x90u || status == 0x80u)
                 {
-                    engine_.handleIncomingMidiNote(d1, d2, static_cast<int>(clampedFrame - offset));
+                    engine_.handleIncomingMidiNote(d1, status == 0x90u ? d2 : uint8_t{ 0 },
+                                                   static_cast<int>(clampedFrame - offset));
                 }
                 else if (status == 0xB0u)
                 {
@@ -452,9 +488,9 @@ protected:
                 }
             }
 
-            // Map Follow Mode stereo inputs and 8 stereo output buses (16 channels).
-            const float* inL = (inputs != nullptr && inputs[0] != nullptr) ? (inputs[0] + offset) : nullptr;
-            const float* inR = (inputs != nullptr && inputs[1] != nullptr) ? (inputs[1] + offset) : nullptr;
+            // Map the side chain and 8 stereo output buses (16 channels).
+            const float* inL = (sideChain && inputs[0] != nullptr) ? (inputs[0] + offset) : nullptr;
+            const float* inR = (sideChain && inputs[1] != nullptr) ? (inputs[1] + offset) : nullptr;
 
             float* outL[kNumMixerBuses];
             float* outR[kNumMixerBuses];
@@ -470,11 +506,9 @@ protected:
                               : fallbackSilent_[static_cast<size_t>(b * 2 + 1)].data();
             }
 
-            const double chunkPpq = ppq + (static_cast<double>(offset) * bpm) / (60.0 * sr);
-
             // Process procedural groove engine + SFZ sampler + 8-bus mixer (zero alloc).
             engine_.processBlock(inL, inR, outL, outR, static_cast<int>(chunk),
-                                 midiOutBuf_, hostPlaying, bpm, chunkPpq);
+                                 midiOutBuf_, hostPlaying, bpm, slice.ppq);
 
             // Emit generated MIDI drum events on channel 10 with block-relative frame offsets.
             for (int i = 0; i < midiOutBuf_.size(); ++i)
@@ -554,7 +588,9 @@ private:
     }
 
     static constexpr uint32_t kFallbackFrames = 8192;
+    const bool isAudioUnit_ = std::strcmp(getPluginFormatName(), "AudioUnit") == 0;
     DrummerEngine engine_;
+    CycleTracker cycle_;
     MidiEventBuffer midiOutBuf_;
     std::array<std::array<float, kFallbackFrames>, kNumMixerBuses * 2> fallbackSilent_{};
     std::atomic<uint32_t> preparedBlockSize_{ 1024 };

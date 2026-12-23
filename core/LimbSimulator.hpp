@@ -60,6 +60,9 @@ public:
     // not appear in `outBar` and do not keep any other playable candidate out.
     // Set `candidatesSolved` when `candidates` is an already solved bar with user hits added
     // on top: its hits then keep the hands they were given unless a user hit is in the way.
+    // Overdubbed hits belong to another player and pass through unchanged.
+    // A swirl is what a hand does while nothing else needs it: it never keeps a hit out and is
+    // cut to fit around them by enforcePerformedPlayability().
     // Fully real-time safe (no heap allocation, bounded fixed arrays).
     LimbSimulationStats solve(const ComposedBar& candidates,
                               const DrummerModel& drummer,
@@ -84,7 +87,8 @@ public:
 
     // Preserve 4-limb playability on performed times (`playedBeat`) after FeelEngine
     // applies pocket delays, swing, jitter, or user timing nudges. Leaves already
-    // playable zero-nudge timings untouched.
+    // playable zero-nudge timings untouched. Ends by fitting swirls around the hits of the hand
+    // that stirs: it has to lift off, get there, and come back to the drum.
     static void enforcePerformedPlayability(ComposedBar& bar,
                                             const DrummerModel& drummer,
                                             double bpm,
@@ -104,6 +108,11 @@ public:
                                         const LimbBoundaryState* prevBarBoundary = nullptr) noexcept;
 
 private:
+    static void fitSwirls(ComposedBar& bar,
+                          const DrummerModel& drummer,
+                          double bpm,
+                          const LimbBoundaryState* prevBarBoundary) noexcept;
+
     struct LimbState
     {
         bool      hasPrev   = false;

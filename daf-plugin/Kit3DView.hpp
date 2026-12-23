@@ -13,7 +13,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
+#include <cstddef>
+#include <tuple>
 
 namespace groovemind
 {
@@ -32,20 +33,34 @@ public:
 
     void resetCamera() noexcept
     {
-        yawDeg_   = 18.0f;
-        pitchDeg_ = 30.0f;
+        yawDeg_   = kYawDeg;
+        pitchDeg_ = kPitchDeg;
         zoom_     = 1.0f;
     }
+
+    bool cameraMoved() const noexcept { return yawDeg_ != kYawDeg || pitchDeg_ != kPitchDeg || zoom_ != 1.0f; }
 
     DrumPiece selectedPiece() const noexcept { return selected_; }
     void      setSelectedPiece(DrumPiece p) noexcept { selected_ = p; }
 
+    // The kit alone as a picture that moves with the hits: no labels, no mouse.
+    void renderPicture(ImDrawList* draw, const ImVec2& pos, const ImVec2& size,
+                       const std::array<float, kNumDrumPieces>& pieceEnergy, float swirlTurn,
+                       bool leftHanded, float dtSec, float scale) noexcept
+    {
+        pictureOnly_ = true;
+        render(draw, pos, size, pieceEnergy, swirlTurn, {}, leftHanded, dtSec, scale);
+        pictureOnly_ = false;
+    }
+
     // Render the interactive 3D drum kit inside `[pos, pos + size]` and return
-    // any drum piece clicked for auditioning/editing.
+    // any drum piece clicked for auditioning/editing. `swirlTurn` is how far round
+    // the snare a stirring brush is [0, 1).
     Kit3DInteraction render(ImDrawList* draw,
                             const ImVec2& pos,
                             const ImVec2& size,
                             const std::array<float, kNumDrumPieces>& pieceEnergy,
+                            float swirlTurn,
                             const std::array<float, kNumLimbs>& limbEnergy,
                             bool leftHanded,
                             float dtSec,
@@ -57,7 +72,6 @@ public:
 
         // 1. Update subtle spring-damper wobble/recoil physics per drum piece.
         const float dt = std::clamp(dtSec, 0.001f, 0.05f);
-        animTime_ += dt;
         for (int i = 0; i < kNumDrumPieces; ++i)
         {
             const float e = pieceEnergy[static_cast<size_t>(i)];
@@ -77,12 +91,18 @@ public:
             wobbleVel_[static_cast<size_t>(i)]   += acc * dt;
             wobblePhase_[static_cast<size_t>(i)] += wobbleVel_[static_cast<size_t>(i)] * dt;
         }
+        // A swirl is no hit: the brush comes down on the head and stays there.
+        const bool stirs = pieceEnergy[static_cast<size_t>(DrumPiece::BrushSwirl)] > 0.0f;
+        stirring_ += ((stirs ? 1.0f : 0.0f) - stirring_) * (1.0f - std::exp(-dt * 14.0f));
 
         // 2. Invisible interaction zone for camera orbit (right-drag or drag empty space) + zoom.
-        ImGui::SetCursorScreenPos(pos);
-        ImGui::InvisibleButton("##Kit3DViewport", size,
-                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-        const bool hovered = ImGui::IsItemHovered();
+        if (!pictureOnly_)
+        {
+            ImGui::SetCursorScreenPos(pos);
+            ImGui::InvisibleButton("##Kit3DViewport", size,
+                                   ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+        }
+        const bool hovered = !pictureOnly_ && ImGui::IsItemHovered();
         const ImVec2 mouse = ImGui::GetIO().MousePos;
 
         if (hovered)
@@ -98,15 +118,12 @@ public:
                 zoom_ = std::clamp(zoom_ + wheel * 0.08f, 0.72f, 1.45f);
         }
 
-        // 3. Draw dark studio stage backdrop with subtle radial spotlight & floor grid.
+        // 3. Camera
         const ImVec2 pMax(pos.x + size.x, pos.y + size.y);
         draw->PushClipRect(pos, pMax, true);
-        draw->AddRectFilledMultiColor(pos, pMax,
-                                      IM_COL32(18, 20, 26, 255), IM_COL32(18, 20, 26, 255),
-                                      IM_COL32(10, 11, 14, 255), IM_COL32(10, 11, 14, 255));
 
-        const ImVec2 center(pos.x + size.x * 0.50f, pos.y + size.y * 0.58f);
-        const float focal = std::min(size.x, size.y) * 0.88f * zoom_;
+        const ImVec2 center(pos.x + size.x * 0.51f, pos.y + size.y * (pictureOnly_ ? 0.57f : 0.52f));
+        const float focal = std::min(size.x, size.y) * (pictureOnly_ ? 1.10f : 1.02f) * zoom_;
 
         const float yaw   = yawDeg_   * (3.14159265f / 180.0f);
         const float pitch = pitchDeg_ * (3.14159265f / 180.0f);
@@ -125,29 +142,14 @@ public:
 
             const float rx = dx * cosY - dz * sinY;
             const float rz = dx * sinY + dz * cosY;
-            const float ry = dy * cosP - rz * sinP;
-            const float depth = dy * sinP + rz * cosP + camDist;
+            const float ry = dy * cosP + rz * sinP; // seen from above
+            const float depth = rz * cosP - dy * sinP + camDist;
 
             const float invZ = focal / std::max(0.35f, depth);
             outDepth = depth;
             outScale = invZ;
             return ImVec2(center.x + rx * invZ, center.y - ry * invZ);
         };
-
-        // Draw studio rug / perspective stage grid on floor (y = 0).
-        const ImU32 gridCol = IM_COL32(48, 52, 62, 90);
-        for (int g = -4; g <= 4; ++g)
-        {
-            const float v = static_cast<float>(g) * 0.25f;
-            float d1, s1, d2, s2;
-            const ImVec2 a = project({ v, 0.0f, -0.35f }, d1, s1);
-            const ImVec2 b = project({ v, 0.0f,  1.25f }, d2, s2);
-            draw->AddLine(a, b, gridCol, 1.0f);
-
-            const ImVec2 c = project({ -1.0f, 0.0f, 0.45f + v * 0.8f }, d1, s1);
-            const ImVec2 d = project({  1.0f, 0.0f, 0.45f + v * 0.8f }, d2, s2);
-            draw->AddLine(c, d, gridCol, 1.0f);
-        }
 
         // Subtle drummer rug ellipse.
         {
@@ -192,6 +194,8 @@ public:
             const DrumPiece p = kVisualPieces[i];
             const auto& info = getPieceInfo(p);
             Vec3 w = piecePosition3D(p, leftHanded);
+            if (p == DrumPiece::AuxPerc) // beside the hi-hat instead of in front of it
+                w = { w.x * 1.4f, w.y, w.z + 0.26f };
 
             // Aggregate linked articulations onto their physical piece.
             float e = visualEnergy_[static_cast<size_t>(p)];
@@ -199,7 +203,8 @@ public:
             if (p == DrumPiece::Snare)
             {
                 e = std::max({ e, visualEnergy_[static_cast<size_t>(DrumPiece::SnareRimshot)],
-                               visualEnergy_[static_cast<size_t>(DrumPiece::SnareSidestick)] });
+                               visualEnergy_[static_cast<size_t>(DrumPiece::SnareSidestick)],
+                               visualEnergy_[static_cast<size_t>(DrumPiece::BrushSweep)] });
             }
             else if (p == DrumPiece::HiHatClosed)
             {
@@ -225,6 +230,31 @@ public:
         std::sort(items.begin(), items.end(), [](const DrawPiece& a, const DrawPiece& b) {
             return a.depth > b.depth;
         });
+
+        // The stands, sorted by where they touch the floor: a drum hides the ones behind it.
+        struct Stand
+        {
+            ImVec2 top, foot;
+            float  depth;
+        };
+        std::array<Stand, std::tuple_size_v<decltype(items)>> stands{};
+        size_t numStands = 0;
+        for (const auto& it : items)
+        {
+            if (it.piece == DrumPiece::Kick || (pictureOnly_ && it.piece == DrumPiece::AuxPerc))
+                continue;
+            float d, sc;
+            const ImVec2 foot = project({ it.worldPos.x, 0.0f, it.worldPos.z }, d, sc);
+            stands[numStands++] = { ImVec2(it.screenPos.x, it.screenPos.y + it.pxHeight * 0.45f), foot, d };
+        }
+        std::sort(stands.begin(), stands.begin() + static_cast<std::ptrdiff_t>(numStands),
+                  [](const Stand& a, const Stand& b) { return a.depth > b.depth; });
+        const auto drawStand = [&](const Stand& stand) {
+            draw->AddLine(stand.foot, stand.top, IM_COL32(130, 136, 148, 175), 2.2f * scale);
+            for (const float side : { -1.0f, 1.0f })
+                draw->AddLine(stand.foot, ImVec2(stand.foot.x + side * 12.0f * scale, stand.foot.y + 5.0f * scale),
+                              IM_COL32(95, 100, 110, 150), 1.6f * scale);
+        };
 
         // Hit-test front-to-back for hover & click audition.
         DrumPiece hoveredPiece = DrumPiece::Count;
@@ -265,28 +295,19 @@ public:
             pitchDeg_ = std::clamp(pitchDeg_ + delta.y * 0.35f,  10.0f, 70.0f);
         }
 
-        // 5. Render each 3D drum piece with stand, shell, rim, head/bronze shading, and strike glow.
+        // 5. Render each 3D drum piece with shell, rim, head/bronze shading, and strike glow.
         const float perspFlat = std::clamp(sinP * 0.82f + 0.14f, 0.25f, 0.88f);
+        size_t nextStand = 0;
         for (const auto& it : items)
         {
+            while (nextStand < numStands && stands[nextStand].depth >= it.depth)
+                drawStand(stands[nextStand++]);
+            if (pictureOnly_ && it.piece == DrumPiece::AuxPerc)
+                continue;
             const auto& info = getPieceInfo(it.piece);
-            const bool isSel = (it.piece == selected_);
+            const bool isSel = !pictureOnly_ && it.piece == selected_;
             const bool isHov = (it.piece == hoveredPiece);
             const float e    = std::clamp(it.energy, 0.0f, 1.0f);
-
-            // Chrome hardware stand from floor to underside.
-            {
-                float fd, fs;
-                const ImVec2 floorPt = project({ it.worldPos.x, 0.0f, it.worldPos.z }, fd, fs);
-                if (it.piece != DrumPiece::Kick)
-                {
-                    draw->AddLine(floorPt, ImVec2(it.screenPos.x, it.screenPos.y + it.pxHeight * 0.45f),
-                                  IM_COL32(130, 136, 148, 175), 2.2f * scale);
-                    // Tripod legs
-                    draw->AddLine(floorPt, ImVec2(floorPt.x - 12.0f * scale, floorPt.y + 5.0f * scale), IM_COL32(95, 100, 110, 150), 1.6f * scale);
-                    draw->AddLine(floorPt, ImVec2(floorPt.x + 12.0f * scale, floorPt.y + 5.0f * scale), IM_COL32(95, 100, 110, 150), 1.6f * scale);
-                }
-            }
 
             if (it.piece == DrumPiece::Kick)
             {
@@ -402,28 +423,35 @@ public:
                     draw->AddEllipse(it.screenPos, ImVec2(rx * (0.3f + 0.7f * e), ry * (0.3f + 0.7f * e)),
                                      IM_COL32(255, 171, 65, static_cast<int>(e * 235)), 0.0f, 28, 2.4f * scale);
                 }
+                if (isSnare && stirring_ > 0.03f)
+                    drawBrush(draw, it.screenPos, rx, ry, swirlTurn, leftHanded);
             }
 
-            // Crisp micro-tag on hovered or selected piece
+            // Name of the hovered or selected piece
             if (isSel || isHov)
             {
-                const char* tag = info.shortName;
+                const char* tag = info.name;
                 const ImVec2 ts = ImGui::CalcTextSize(tag);
                 const ImVec2 lp(it.screenPos.x - ts.x * 0.5f, it.screenPos.y - it.pxRadius * 0.55f - ts.y - 3.0f * scale);
-                draw->AddRectFilled(ImVec2(lp.x - 4.0f, lp.y - 1.0f),
-                                    ImVec2(lp.x + ts.x + 4.0f, lp.y + ts.y + 1.0f),
-                                    IM_COL32(14, 14, 18, 215), 3.0f);
+                draw->AddRectFilled(ImVec2(lp.x - 6.0f * scale, lp.y - 1.0f * scale),
+                                    ImVec2(lp.x + ts.x + 6.0f * scale, lp.y + ts.y + 1.0f * scale),
+                                    IM_COL32(14, 14, 18, 215), 5.0f * scale);
                 draw->AddText(lp, isSel ? IM_COL32(255, 171, 65, 255) : IM_COL32(239, 236, 226, 255), tag);
             }
         }
 
-        // 6. Overlay live 4-Limb activity LEDs (RH, LH, RF, LF) in bottom-left corner of 3D stage.
+        if (pictureOnly_)
         {
-            const float pad = 10.0f * scale;
-            const float chipW = 54.0f * scale;
-            const float chipH = 22.0f * scale;
+            draw->PopClipRect();
+            return out;
+        }
+
+        // 6. Which hands and feet are playing, along the foot.
+        {
             const float gap   = 6.0f * scale;
-            const float y0    = pMax.y - chipH - pad;
+            const float chipW = (size.x - 3.0f * gap) / static_cast<float>(kNumLimbs);
+            const float chipH = 24.0f * scale;
+            const float y0    = pMax.y - chipH;
             const ImU32 limbCols[4] = {
                 IM_COL32(62, 199, 184, 255),  // RH teal
                 IM_COL32(255, 171, 65, 255),  // LH amber
@@ -432,47 +460,70 @@ public:
             };
             for (int l = 0; l < kNumLimbs; ++l)
             {
-                const float x0 = pos.x + pad + static_cast<float>(l) * (chipW + gap);
+                const float x0 = pos.x + static_cast<float>(l) * (chipW + gap);
                 const float e = std::clamp(limbEnergy[static_cast<size_t>(l)], 0.0f, 1.0f);
                 draw->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + chipW, y0 + chipH),
-                                    IM_COL32(20, 22, 27, 215), 4.0f);
-                draw->AddRect(ImVec2(x0, y0), ImVec2(x0 + chipW, y0 + chipH),
-                              e > 0.08f ? limbCols[l] : IM_COL32(62, 65, 74, 180), 4.0f, 0, 1.2f);
-                // LED dot
-                const ImVec2 dotC(x0 + 11.0f * scale, y0 + chipH * 0.5f);
-                draw->AddCircleFilled(dotC, 4.5f * scale,
-                                      e > 0.08f ? limbCols[l] : IM_COL32(55, 58, 66, 255));
-                draw->AddText(ImVec2(x0 + 21.0f * scale, y0 + 3.0f * scale),
-                              IM_COL32(235, 232, 224, 255), kLimbShortNames[l]);
+                                    IM_COL32(22, 23, 27, 215), 6.0f * scale);
+                draw->AddCircleFilled(ImVec2(x0 + 14.0f * scale, y0 + chipH * 0.5f), 4.5f * scale,
+                                      e > 0.08f ? limbCols[l] : IM_COL32(62, 64, 72, 255), 16);
+                draw->AddText(ImVec2(x0 + 26.0f * scale, y0 + 0.5f * (chipH - ImGui::GetTextLineHeight())),
+                              e > 0.08f ? IM_COL32(240, 237, 226, 255) : IM_COL32(176, 177, 182, 255), kLimbNames[l]);
             }
-
-            // Camera interaction hint in bottom-right.
-            const char* hint = "Click drum to audition  |  Right-drag orbit  |  Wheel zoom";
-            const ImVec2 hs = ImGui::CalcTextSize(hint);
-            draw->AddText(ImVec2(pMax.x - hs.x - pad, pMax.y - hs.y - pad),
-                          IM_COL32(150, 152, 160, 190), hint);
         }
 
-        // Top-left selected piece readout badge
-        {
-            const auto& selInfo = getPieceInfo(selected_);
-            char badge[96];
-            std::snprintf(badge, sizeof(badge), "3D KIT  |  Selected: %s  (Bus: %s)",
-                          selInfo.name, kMixerBusShortNames[selInfo.defaultBus]);
-            draw->AddText(ImVec2(pos.x + 12.0f * scale, pos.y + 8.0f * scale),
-                          IM_COL32(220, 218, 210, 215), badge);
-        }
+        draw->AddText(pos, IM_COL32(128, 130, 137, 255), "Click a drum to hear it. Drag to turn the kit, scroll to zoom.");
 
         draw->PopClipRect();
         return out;
     }
 
 private:
-    float     yawDeg_   = 18.0f;
-    float     pitchDeg_ = 30.0f;
+    // A wire brush going round on the head, with the trail it leaves.
+    void drawBrush(ImDrawList* draw, const ImVec2& c, float rx, float ry, float turn, bool leftHanded) const noexcept
+    {
+        constexpr float kTwoPi = 6.2831853f;
+        const float way = leftHanded ? -1.0f : 1.0f; // the hand that does not lead, seen from the stool
+        const auto  on  = [&](float t, float r) {
+            const float a = kTwoPi * (t * way - 0.25f);
+            return ImVec2(c.x + rx * r * std::cos(a), c.y + ry * r * std::sin(a));
+        };
+        const auto  ink = [&](float alpha) { return IM_COL32(52, 46, 40, static_cast<int>(255.0f * alpha * stirring_)); };
+
+        constexpr int   kPieces = 24;
+        constexpr float kTrail  = 0.55f, kCircle = 0.56f, kHalfWidth = 0.19f; // of a turn, of the head
+        const ImDrawListFlags smooth = draw->Flags;
+        draw->Flags &= ~ImDrawListFlags_AntiAliasedFill; // no seams between the pieces
+        for (int i = 0; i < kPieces; ++i)
+        {
+            const float from = kTrail * static_cast<float>(i) / kPieces, to = kTrail * static_cast<float>(i + 1) / kPieces;
+            const float left = 1.0f - from / kTrail;
+            draw->AddQuadFilled(on(turn - from, kCircle - kHalfWidth), on(turn - from, kCircle + kHalfWidth),
+                                on(turn - to, kCircle + kHalfWidth), on(turn - to, kCircle - kHalfWidth), ink(0.30f * left * left));
+        }
+        draw->Flags = smooth;
+
+        // Wires from the handle to the head. The hand hardly moves: it turns the brush from the wrist.
+        const ImVec2 tip  = on(turn, kCircle);
+        const ImVec2 hand(c.x - way * rx * 0.55f + (tip.x - c.x) * 0.45f, c.y + ry * 1.55f + (tip.y - c.y) * 0.45f);
+        const ImVec2 neck(tip.x + (hand.x - tip.x) * 0.45f, tip.y + (hand.y - tip.y) * 0.45f);
+        const float  dx = neck.y - tip.y, dy = tip.x - neck.x, len = std::max(1.0f, std::sqrt(dx * dx + dy * dy));
+        for (int i = -2; i <= 2; ++i)
+        {
+            const float side = 0.17f * rx * static_cast<float>(i) / (2.0f * len);
+            draw->AddLine(neck, ImVec2(tip.x + dx * side * 2.0f, tip.y + dy * side * 2.0f), ink(0.85f), std::max(1.0f, rx * 0.022f));
+        }
+        draw->AddLine(neck, hand, IM_COL32(24, 24, 28, static_cast<int>(255.0f * stirring_)), rx * 0.13f);
+    }
+
+    static constexpr float kYawDeg   = 18.0f;
+    static constexpr float kPitchDeg = 30.0f;
+
+    float     yawDeg_   = kYawDeg;
+    float     pitchDeg_ = kPitchDeg;
     float     zoom_     = 1.0f;
-    float     animTime_ = 0.0f;
     DrumPiece selected_ = DrumPiece::Snare;
+    bool      pictureOnly_ = false;
+    float     stirring_    = 0.0f; // follows a brush onto the snare and off it
 
     std::array<float, kNumDrumPieces> visualEnergy_{};
     std::array<float, kNumDrumPieces> wobblePhase_{};

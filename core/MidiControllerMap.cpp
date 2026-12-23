@@ -32,7 +32,7 @@ void MidiControllerMap::resetDefaults() noexcept
     assign(16, MidiControlTarget::PushPull);
     assign(17, MidiControlTarget::Swing);
     assign(18, MidiControlTarget::AccentAmount);
-    assign(19, MidiControlTarget::FillIntensity);
+    assign(19, MidiControlTarget::FillComplexity);
     assign(64, MidiControlTarget::TriggerFill);     // Sustain pedal -> Trigger Fill
     assign(65, MidiControlTarget::LiveLoopToggle);
     assign(66, MidiControlTarget::ArrangerToggle);

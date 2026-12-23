@@ -1,0 +1,93 @@
+{
+ "id": "com.duskaudio.groovemind.gmdfills",
+ "name": "GrooveMind Fills (GMD)",
+ "version": "1.0.0",
+ "author": "Dusk Audio; fills from the Groove MIDI Dataset (Google LLC, CC-BY 4.0)",
+ "description": "Recorded fills by real drummers, cut from the Groove MIDI Dataset's fill performances (CC-BY 4.0, see DATASETS.md), for the built-in styles.",
+ "fills": [
+  {
+   "pool": "afrocuban.json",
+   "styles": [
+    "latin"
+   ]
+  },
+  {
+   "pool": "country.json",
+   "styles": [
+    "country"
+   ]
+  },
+  {
+   "pool": "funk.json",
+   "styles": [
+    "funk",
+    "blues"
+   ]
+  },
+  {
+   "pool": "gospel.json",
+   "styles": [
+    "soul",
+    "rnb"
+   ]
+  },
+  {
+   "pool": "hiphop.json",
+   "styles": [
+    "hiphop",
+    "rnb"
+   ]
+  },
+  {
+   "pool": "jazz.json",
+   "styles": [
+    "jazz"
+   ]
+  },
+  {
+   "pool": "latin.json",
+   "styles": [
+    "latin"
+   ]
+  },
+  {
+   "pool": "neworleans.json",
+   "styles": [
+    "funk"
+   ]
+  },
+  {
+   "pool": "pop.json",
+   "styles": [
+    "pop"
+   ]
+  },
+  {
+   "pool": "punk.json",
+   "styles": [
+    "punk"
+   ]
+  },
+  {
+   "pool": "reggae.json",
+   "styles": [
+    "latin"
+   ]
+  },
+  {
+   "pool": "rock.json",
+   "styles": [
+    "rock",
+    "pop",
+    "blues"
+   ]
+  },
+  {
+   "pool": "soul.json",
+   "styles": [
+    "soul",
+    "rnb"
+   ]
+  }
+ ]
+}

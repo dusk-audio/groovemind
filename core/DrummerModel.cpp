@@ -85,6 +85,10 @@ bool DrummerLibrary::loadExpansionJson(const std::filesystem::path& filePath, st
     d.crashTendency      = std::clamp(root["crash_tendency"].asFloat(0.75f), 0.0f, 1.0f);
     d.flamTendency       = std::clamp(root["flam_tendency"].asFloat(0.25f), 0.0f, 1.0f);
     d.swingBias          = std::clamp(root["swing_bias"].asFloat(0.0f), -0.2f, 0.3f);
+    d.rideTendency       = std::clamp(root["ride_tendency"].asFloat(0.0f), 0.0f, 1.0f);
+    d.brushes            = root["brushes"].asBool(false);
+    d.kit                = stockKitById(root["kit"].asString(""), d.kit);
+    d.brushKit           = stockKitById(root["brushKit"].asString(""), d.brushKit);
 
     const auto& pocket = root["pocket_ms"];
     if (pocket.isObject())
@@ -108,6 +112,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "alex"; d.name = "Alex - Versatile";
+        d.kit = KIT_STUDIO; d.brushKit = KIT_SOFT_BRUSHES;
         d.description = "Balanced studio session drummer with crisp pocket and musical phrasing.";
         d.maxHandRateHz = 12.0f; d.maxFootRateHz = 7.5f; d.handReachSpeedMps = 3.5f;
         d.weakHandPowerRatio = 0.90f;
@@ -122,6 +127,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "jordan"; d.name = "Jordan - Groovy";
+        d.kit = KIT_VINTAGE; d.brushKit = KIT_SOFT_BRUSHES;
         d.description = "Deep laid-back snare pocket, silky ghost notes, and linear groove fills.";
         d.maxHandRateHz = 11.5f; d.maxFootRateHz = 7.0f; d.handReachSpeedMps = 3.3f;
         d.weakHandPowerRatio = 0.87f;
@@ -137,6 +143,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "sam"; d.name = "Sam - Steady";
+        d.kit = KIT_ROAD; d.brushKit = KIT_TRAIN_BRUSHES;
         d.description = "Rock-solid timekeeper with surgical consistency and tasteful minimal fills.";
         d.maxHandRateHz = 10.5f; d.maxFootRateHz = 6.8f; d.handReachSpeedMps = 3.1f;
         d.weakHandPowerRatio = 0.92f;
@@ -151,6 +158,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "riley"; d.name = "Riley - Energetic";
+        d.kit = KIT_WAREHOUSE; d.brushKit = KIT_TRAIN_BRUSHES;
         d.description = "Hard-hitting forward push, thunderous tom cascades, and explosive crashes.";
         d.maxHandRateHz = 13.5f; d.maxFootRateHz = 9.0f; d.handReachSpeedMps = 4.2f;
         d.weakHandPowerRatio = 0.91f;
@@ -165,6 +173,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "casey"; d.name = "Casey - Technical";
+        d.kit = KIT_PRECISION; d.brushKit = KIT_SOFT_BRUSHES;
         d.description = "Open-handed virtuoso with fast linear chops, ghost-note intricacy, and wide kit reach.";
         d.openHandedGroove = true;
         d.maxHandRateHz = 16.0f; d.maxFootRateHz = 10.5f; d.handReachSpeedMps = 5.0f;
@@ -180,6 +189,7 @@ void DrummerLibrary::initBuiltInDrummers()
     {
         DrummerModel d;
         d.id = "morgan"; d.name = "Morgan - Jazz";
+        d.kit = KIT_JAZZ; d.brushKit = KIT_SOFT_BRUSHES;
         d.description = "Expressive left-handed jazz improviser with feathered kick, ride float, and interactive comping.";
         d.leftHanded = true;
         d.maxHandRateHz = 13.0f; d.maxFootRateHz = 7.2f; d.handReachSpeedMps = 3.8f;
@@ -188,7 +198,39 @@ void DrummerLibrary::initBuiltInDrummers()
         d.pushPullBias = -0.10f; d.timingVariationMs = 7.5f; d.powerVariation = 0.20f;
         d.dynamicRange = 0.95f; d.ghostNoteTendency = 1.10f; d.accentTendency = 0.78f;
         d.fillBusyness = 0.64f; d.fillSyncopation = 0.86f; d.crashTendency = 0.40f; d.flamTendency = 0.30f;
-        d.swingBias = 0.14f;
+        d.swingBias = 0.14f; d.rideTendency = 0.65f;
+        addDrummer(d);
+    }
+
+    // 6: Robin - Soft brushes for ballads and jazz
+    {
+        DrummerModel d;
+        d.id = "robin"; d.name = "Robin - Soft Brushes";
+        d.kit = KIT_JAZZ; d.brushKit = KIT_SOFT_BRUSHES;
+        d.description = "Stirs a steady swirl under quiet taps, leaves room, and turns phrases without a crash.";
+        d.maxHandRateHz = 12.0f; d.maxFootRateHz = 7.0f; d.handReachSpeedMps = 3.3f;
+        d.weakHandPowerRatio = 0.94f;
+        d.pocketDelayMs = { +1.0f, +4.5f, -1.0f, +2.0f, +0.5f, +1.0f };
+        d.pushPullBias = -0.12f; d.timingVariationMs = 5.0f; d.powerVariation = 0.13f;
+        d.dynamicRange = 0.76f; d.ghostNoteTendency = 0.55f; d.accentTendency = 0.45f;
+        d.fillBusyness = 0.42f; d.fillSyncopation = 0.45f; d.crashTendency = 0.25f; d.flamTendency = 0.12f;
+        d.brushes = true;
+        addDrummer(d);
+    }
+
+    // 7: Dale - Rolling train beats
+    {
+        DrummerModel d;
+        d.id = "dale"; d.name = "Dale - Rolling Brushes";
+        d.kit = KIT_ROAD; d.brushKit = KIT_TRAIN_BRUSHES;
+        d.description = "Rolls both brushes in even sixteenths with strong offbeats and short snare turnarounds.";
+        d.maxHandRateHz = 13.0f; d.maxFootRateHz = 7.8f; d.handReachSpeedMps = 3.6f;
+        d.weakHandPowerRatio = 0.92f;
+        d.pocketDelayMs = { -0.5f, +1.0f, -1.0f, +0.5f, 0.0f, 0.0f };
+        d.pushPullBias = +0.05f; d.timingVariationMs = 4.0f; d.powerVariation = 0.12f;
+        d.dynamicRange = 0.80f; d.ghostNoteTendency = 0.80f; d.accentTendency = 0.60f;
+        d.fillBusyness = 0.58f; d.fillSyncopation = 0.40f; d.crashTendency = 0.80f; d.flamTendency = 0.25f;
+        d.brushes = true;
         addDrummer(d);
     }
 }

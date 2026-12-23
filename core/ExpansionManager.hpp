@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see LICENSE).
 //
 // ExpansionManager.hpp — Expansion & MiniPak (.gmpak) loader adding custom
-// StyleModels, DrummerModels, and SFZ Drum Kits, unified with Dusk Studio's
+// StyleModels, recorded fills, DrummerModels, and SFZ Drum Kits, unified with Dusk Studio's
 // managed SFZ library.
 
 #pragma once
 
+#include "DrumKits.hpp"
 #include "DrummerModel.hpp"
 #include "DuskSfzLibrary.hpp"
 #include "StyleModel.hpp"
@@ -29,6 +30,7 @@ struct MiniPakInfo
     int                   stylesAdded   = 0;
     int                   drummersAdded = 0;
     int                   kitsAdded     = 0;
+    int                   fillsAdded    = 0;
 };
 
 class ExpansionManager
@@ -52,12 +54,19 @@ public:
     void refreshSfzKits(bool drumsOnly = true);
 
     const std::vector<MiniPakInfo>&      loadedPaks() const noexcept { return paks_; }
+    // SFZ kits to choose from, without GrooveMind's own.
     const std::vector<DiscoveredSfzKit>& kits() const noexcept       { return kits_; }
+    // GrooveMind's own kits, by StockKit: empty paths, or none at all, where they are not installed.
+    const std::vector<std::filesystem::path>& stockKits() const noexcept { return stockKits_; }
+    // The folder of the pack they are from.
+    const std::filesystem::path& stockKitPack() const noexcept { return stockKitPack_; }
 
 private:
     std::vector<MiniPakInfo>      paks_;
     std::vector<DiscoveredSfzKit> pakKits_;
     std::vector<DiscoveredSfzKit> kits_;
+    std::vector<std::filesystem::path> stockKits_;
+    std::filesystem::path              stockKitPack_;
 };
 
 } // namespace groovemind

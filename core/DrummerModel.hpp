@@ -3,10 +3,11 @@
 //
 // DrummerModel.hpp — Procedural virtual drummer profiles modeling limb
 // physiology, sticking preference, pocket delays, power/timing variation,
-// push/pull, and musical phrasing. Built-in 6 drummers + JSON expansion loader.
+// push/pull, and musical phrasing. Built-in drummers + JSON expansion loader.
 
 #pragma once
 
+#include "DrumKits.hpp"
 #include "DrumTypes.hpp"
 
 #include <array>
@@ -52,13 +53,19 @@ struct DrummerModel
     float fillSyncopation     = 0.45f; // Linear/syncopated vs straight fills [0..1]
     float crashTendency       = 0.75f; // Likelihood of phrase-start crashes
     float flamTendency        = 0.25f; // Likelihood of flams on heavy accents/fills
+    float rideTendency        = 0.0f;  // Session player: how soon the hat hand moves to the ride [0..1]
     float swingBias           = 0.0f;  // Drummer's natural swing offset [-0.15..+0.25]
+    bool  brushes             = false; // Session player: picks up brushes whatever the style
+
+    // What this drummer sits down at (StockKit), with sticks and with brushes.
+    int   kit                 = KIT_STUDIO;
+    int   brushKit            = KIT_SOFT_BRUSHES;
 };
 
 class DrummerLibrary
 {
 public:
-    static constexpr int kMaxDrummers = 24;
+    static constexpr int kMaxDrummers = 64;
 
     DrummerLibrary();
 

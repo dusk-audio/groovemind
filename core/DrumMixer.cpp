@@ -98,30 +98,24 @@ DrumMixer::BusVoicing DrumMixer::voicingForBus(int bus) noexcept
 
 DrumMixer::DrumMixer()
 {
-    // Musical studio drum console defaults.
-    params_[BUS_MAIN].compEnabled.store(true, std::memory_order_relaxed);
-    params_[BUS_MAIN].compThresholdDb.store(-10.0f, std::memory_order_relaxed);
-    params_[BUS_MAIN].compRatio.store(2.5f, std::memory_order_relaxed);
-    params_[BUS_MAIN].compMakeupDb.store(1.0f, std::memory_order_relaxed);
+    // Kits arrive mixed: the desk starts out flat, with a little glue on the sum. The compressors of
+    // the drums are set up, but off.
+    const auto comp = [this](int bus, bool on, float threshold, float ratio, float makeup)
+    {
+        auto& p = params_[static_cast<size_t>(bus)];
+        p.compEnabled.store(on, std::memory_order_relaxed);
+        p.compThresholdDb.store(threshold, std::memory_order_relaxed);
+        p.compRatio.store(ratio, std::memory_order_relaxed);
+        p.compMakeupDb.store(makeup, std::memory_order_relaxed);
+    };
+    comp(BUS_MAIN,  true,  -8.0f, 2.0f, 0.0f);
+    comp(BUS_KICK,  false, -14.0f, 4.0f, 2.0f);
+    comp(BUS_SNARE, false, -14.0f, 3.5f, 2.0f);
+    comp(BUS_TOMS,  false, -14.0f, 3.5f, 2.0f);
+    comp(BUS_ROOM,  false, -24.0f, 5.0f, 4.0f);
 
-    params_[BUS_KICK].compEnabled.store(true, std::memory_order_relaxed);
-    params_[BUS_KICK].compThresholdDb.store(-14.0f, std::memory_order_relaxed);
-    params_[BUS_KICK].compRatio.store(4.0f, std::memory_order_relaxed);
-    params_[BUS_KICK].compMakeupDb.store(1.5f, std::memory_order_relaxed);
-
-    params_[BUS_SNARE].compEnabled.store(true, std::memory_order_relaxed);
-    params_[BUS_SNARE].compThresholdDb.store(-14.0f, std::memory_order_relaxed);
-    params_[BUS_SNARE].compRatio.store(3.5f, std::memory_order_relaxed);
-    params_[BUS_SNARE].compMakeupDb.store(1.5f, std::memory_order_relaxed);
+    // What the echo hears once its mix is turned up.
     params_[BUS_SNARE].delaySend.store(0.10f, std::memory_order_relaxed);
-
-    params_[BUS_HIHAT].gainDb.store(-2.0f, std::memory_order_relaxed);
-    params_[BUS_OVERHEADS].gainDb.store(-2.0f, std::memory_order_relaxed);
-    params_[BUS_ROOM].gainDb.store(-5.5f, std::memory_order_relaxed);
-    params_[BUS_ROOM].compEnabled.store(true, std::memory_order_relaxed);
-    params_[BUS_ROOM].compThresholdDb.store(-18.0f, std::memory_order_relaxed);
-    params_[BUS_ROOM].compRatio.store(5.0f, std::memory_order_relaxed);
-    params_[BUS_ROOM].compMakeupDb.store(2.0f, std::memory_order_relaxed);
     params_[BUS_AUX_PERC].delaySend.store(0.18f, std::memory_order_relaxed);
 
     prepare(48000.0, 1024);

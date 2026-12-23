@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see LICENSE).
 
 #include "SfzDrumSampler.hpp"
+#include "PackPath.hpp"
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
 #include <sfizz.h>
@@ -23,6 +24,45 @@ namespace groovemind
 namespace
 {
 constexpr float kTwoPi = 6.28318530717958647692f;
+
+int64_t clockNs() noexcept
+{
+    return std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+constexpr const char* kBuiltInName = "Built-In Acoustic 4xRR";
+
+// A cymbal or a floor tom rings under everything that is struck after it, on two buses.
+constexpr int kKitVoices     = 160;
+constexpr int kPreloadFrames = 16384;
+// Clean at any host rate. The same while the engine waits for its samples, or a bounce would
+// change its sound where it starts to wait.
+constexpr int kSampleQuality = 5;
+// So far ahead of the clock, a host is bouncing and not playing live.
+constexpr double kBounceSeconds = 0.15;
+// Far enough ahead to stop for a kit that is still loading. Some hosts play a little ahead too,
+// and there a stop would be heard.
+constexpr double kWaitForKitSeconds = 0.5;
+// How long in all, and how much of that every second of music brings back: a bounce in which the
+// kit changes all the time still has to end.
+constexpr double kMaxKitPatience    = 15.0;
+constexpr double kPatiencePerSecond = 1.5;
+// How long the last notes of a replaced kit take to fade.
+constexpr float kDepartSeconds = 0.08f;
+
+//                                                   main   kick   snare  hat    toms   ovh    room   perc
+constexpr std::array<float, kNumMixerBuses> kBuiltInGain{ 0.50f, 0.45f, 0.45f, 0.40f, 0.50f, 0.40f, 0.27f, 0.50f };
+
+// Tones of the built-in kit (PARAM_KIT).
+constexpr int kAcousticTone = 0;
+constexpr int kBrushTone    = 1;
+
+// Natural stereo placement from the drummer's seat, by the drum's place in the 3D kit.
+float piecePan(DrumPiece piece) noexcept
+{
+    return std::clamp(getPieceInfo(piece).pos3D.x * 1.15f, -0.75f, 0.75f);
+}
+float snarePan() noexcept { return piecePan(DrumPiece::Snare); }
 
 inline float nextNoise(uint32_t& state) noexcept
 {
@@ -90,6 +130,7 @@ struct SfzExpandBudget
     bool   limitExceeded = false;
     std::string error;
     std::vector<std::filesystem::path> activeStack;
+    std::filesystem::path packDir; // nothing from outside this folder, if there is one
 };
 
 // Recursively expand #include directives and collect #define macros (off-thread)
@@ -250,6 +291,12 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
                 std::error_code incEc;
                 if (!std::filesystem::is_regular_file(incPath, incEc))
                     incPath = filePath.parent_path() / std::filesystem::u8path(incRel);
+                if (!budget.packDir.empty() && std::filesystem::exists(incPath, incEc) && !liesIn(budget.packDir, incPath))
+                {
+                    budget.limitExceeded = true;
+                    budget.error = "SFZ #include leads out of its pack: " + incPath.filename().u8string();
+                    return;
+                }
                 expandSfzFileRecursive(incPath, rootDir, depth + 1, out, defines,
                                        sawOutputOpcode, sawSmDrumsMarker, budget);
                 continue;
@@ -328,7 +375,8 @@ std::string stripLineComments(const std::string& block)
 } // namespace
 
 SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::path& sfzPath,
-                                                      KitKeymap keymapOverride)
+                                                      KitKeymap keymapOverride,
+                                                      const std::filesystem::path& packDir)
 {
     SfzPreprocessResult res{};
     std::ostringstream expanded;
@@ -336,6 +384,7 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
     bool sawOutput = false;
     bool sawSmDrums = false;
     SfzExpandBudget budget{};
+    budget.packDir = packDir;
 
     const auto rootDir = sfzPath.parent_path();
     expandSfzFileRecursive(sfzPath, rootDir, 0, expanded, defines, sawOutput, sawSmDrums, budget);
@@ -352,6 +401,7 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
         : (sawSmDrums ? KitKeymap::SMDrums : KitKeymap::GM);
 
     const std::string text = expanded.str();
+    res.hasRoundRobins = text.find("seq_length=") != std::string::npos || text.find("lorand=") != std::string::npos;
     if (sawOutput)
     {
         res.alreadyMultiOut = true;
@@ -505,13 +555,189 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
 }
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+namespace
+{
+// Which notes of a loaded kit play something. sfizz leaves out regions whose sample is missing.
+std::bitset<128> playableNotes(sfizz_synth_t* synth)
+{
+    struct Region
+    {
+        int  low      = 0;
+        int  high     = -1;
+        bool onAttack = true;
+    } region;
+    sfizz_client_t* const client = sfizz_create_client(&region);
+    sfizz_set_receive_callback(client, [](void* data, int, const char* path, const char* sig, const sfizz_arg_t* args)
+    {
+        auto& r = *static_cast<Region*>(data);
+        const std::string_view asked(path);
+        if (asked.find("/key_range") != std::string_view::npos && std::string_view(sig) == "ii")
+        {
+            r.low  = args[0].i;
+            r.high = args[1].i;
+        }
+        else if (asked.find("/trigger") != std::string_view::npos && std::string_view(sig) == "s")
+            r.onAttack = std::string_view(args[0].s).substr(0, 7) != "release";
+    });
+
+    std::bitset<128> notes;
+    const int count = sfizz_get_num_regions(synth);
+    for (int i = 0; i < count; ++i)
+    {
+        region = Region{};
+        const std::string path = "/region" + std::to_string(i);
+        sfizz_send_message(synth, client, 0, (path + "/key_range").c_str(), "", nullptr);
+        sfizz_send_message(synth, client, 0, (path + "/trigger").c_str(), "", nullptr);
+        if (region.onAttack)
+            for (int n = std::max(0, region.low); n <= std::min(127, region.high); ++n)
+                notes.set(static_cast<size_t>(n));
+    }
+    sfizz_delete_client(client);
+    return notes;
+}
+
+// The drums that come closest to `piece`, best first, for kits that do not have it.
+std::array<DrumPiece, 3> standIns(DrumPiece piece) noexcept
+{
+    using P = DrumPiece;
+    switch (piece)
+    {
+        case P::Snare:          return { P::SnareRimshot, P::Count, P::Count };
+        case P::SnareRimshot:   return { P::Snare, P::Count, P::Count };
+        case P::SnareSidestick: return { P::SnareRimshot, P::Snare, P::Count };
+        case P::HiHatClosed:    return { P::HiHatPedal, P::HiHatOpen, P::Ride };
+        case P::HiHatOpen:      return { P::HiHatClosed, P::HiHatPedal, P::Count };
+        case P::HiHatPedal:     return { P::HiHatClosed, P::Count, P::Count };
+        case P::TomHigh:        return { P::TomMid, P::TomLow, P::TomFloor };
+        case P::TomMid:         return { P::TomHigh, P::TomLow, P::TomFloor };
+        case P::TomLow:         return { P::TomFloor, P::TomMid, P::TomHigh };
+        case P::TomFloor:       return { P::TomLow, P::TomMid, P::TomHigh };
+        case P::Crash1:         return { P::Crash2, P::Ride, P::Count };
+        case P::Crash2:         return { P::Crash1, P::Ride, P::Count };
+        case P::Ride:           return { P::RideBell, P::HiHatClosed, P::Count };
+        case P::RideBell:       return { P::Ride, P::HiHatClosed, P::Count };
+        default:                return { P::Count, P::Count, P::Count };
+    }
+}
+
+// The note that plays `piece` in a kit with sounds on `notes`: its own, another one the key map
+// gives to the same drum, or a stand-in's. A drum without any of them keeps its own.
+uint8_t noteForPiece(DrumPiece piece, KitKeymap map, const std::bitset<128>& notes) noexcept
+{
+    auto noteOf = [&](DrumPiece p) noexcept
+    {
+        const int own = pieceToMidiNote(p, map);
+        if (notes.test(static_cast<size_t>(own)))
+            return own;
+        // Every note without a drum of its own counts as percussion, whatever a kit has on it.
+        for (int n = 0; p != DrumPiece::AuxPerc && n < 128; ++n)
+            if (notes.test(static_cast<size_t>(n)) && midiNoteToPiece(n, map) == p)
+                return n;
+        return -1;
+    };
+    int note = noteOf(piece);
+    for (const DrumPiece other : standIns(piece))
+        if (note < 0 && other != DrumPiece::Count)
+            note = noteOf(other);
+    return note >= 0 ? static_cast<uint8_t>(note) : pieceToMidiNote(piece, map);
+}
+
+struct KitLevel
+{
+    float volumeDb  = 0.0f; // brings the kit's backbeat to where every kit has it
+    float sweepGain = 1.0f; // fits GrooveMind's own sweeps and swirls to the kit's snare
+};
+
+// SFZ kits come at any level, and their backbeat says which.
+KitLevel measureKit(sfizz_synth_t* synth, int snareNote, bool brushes, double sampleRate, int blockSize)
+{
+    constexpr float kBackbeat  = 0.66f;
+    const double    backbeatDb = brushes ? -25.0 : -22.3; // of its first 0.3 s, both channels together
+    std::array<std::vector<float>, kNumMixerBuses * 2> buses;
+    std::array<float*, kNumMixerBuses * 2> chans{};
+    for (size_t c = 0; c < buses.size(); ++c)
+    {
+        buses[c].assign(static_cast<size_t>(blockSize), 0.0f);
+        chans[c] = buses[c].data();
+    }
+    std::vector<float> unused(static_cast<size_t>(blockSize), 0.0f);
+
+    sfizz_set_volume(synth, 0.0f);
+    sfizz_enable_freewheeling(synth);
+    sfizz_send_hd_note_on(synth, 0, snareNote, kBackbeat);
+    BrushKit brush;
+    brush.prepare(sampleRate);
+    brush.strike(DrumPiece::Snare, kBackbeat, false, 0, 0.0f, 0.0f, 0);
+
+    // Brushes are over sooner than a snare: the two are compared by how they start.
+    const int startFrames = static_cast<int>(0.06 * sampleRate);
+    const int allFrames   = static_cast<int>(0.30 * sampleRate);
+    double kitStart = 0.0, kitAll = 0.0, brushStart = 0.0;
+    for (int done = 0; done < allFrames; done += blockSize)
+    {
+        for (auto& b : buses)
+            std::fill(b.begin(), b.end(), 0.0f);
+        sfizz_render_block(synth, chans.data(), kNumMixerBuses * 2, blockSize);
+        const int frames = std::min(blockSize, allFrames - done);
+        for (int n = 0; n < frames; ++n)
+        {
+            float l = 0.0f, r = 0.0f;
+            for (size_t c = 0; c < buses.size(); c += 2)
+            {
+                l += buses[c][static_cast<size_t>(n)];
+                r += buses[c + 1][static_cast<size_t>(n)];
+            }
+            const double energy = static_cast<double>(l * l + r * r);
+            kitAll += energy;
+            if (done + n < startFrames)
+                kitStart += energy;
+        }
+        if (done >= startFrames)
+            continue;
+        for (auto& b : buses)
+            std::fill(b.begin(), b.end(), 0.0f);
+        brush.render(chans.data(), chans.data() + kNumMixerBuses, unused.data(), unused.data(), blockSize);
+        for (int n = 0; n < std::min(blockSize, startFrames - done); ++n)
+        {
+            const float l = buses[BUS_SNARE][static_cast<size_t>(n)];
+            const float r = buses[kNumMixerBuses + BUS_SNARE][static_cast<size_t>(n)];
+            brushStart += static_cast<double>(l * l + r * r);
+        }
+    }
+    sfizz_all_sound_off(synth);
+
+    KitLevel level;
+    if (kitAll < 1.0e-9 || kitStart < 1.0e-9 || brushStart < 1.0e-9)
+        return level;
+    level.volumeDb  = static_cast<float>(std::clamp(backbeatDb - 10.0 * std::log10(kitAll / allFrames), -18.0, 18.0));
+    level.sweepGain = std::clamp(static_cast<float>(std::sqrt(kitStart / brushStart))
+                                     * std::pow(10.0f, 0.05f * level.volumeDb), 0.1f, 4.0f);
+    sfizz_set_volume(synth, level.volumeDb);
+    return level;
+}
+
+bool namedAfterBrushes(const std::filesystem::path& sfzPath)
+{
+    return toLowerStr(sfzPath.stem().u8string()).find("brush") != std::string::npos
+        || toLowerStr(sfzPath.parent_path().filename().u8string()).find("brush") != std::string::npos;
+}
+} // namespace
+
 struct SfzDrumSampler::LoadedKit
 {
     sfizz_synth_t* synth       = nullptr;
     KitKeymap      keymap      = KitKeymap::GM;
     bool           hasRoomBus  = false;
+    bool           hasRepeats  = false; // several recordings of one stroke, played in turn
     bool           autoRouted  = false;
     int            regionCount = 0;
+    float          sweepGain   = 1.0f; // fits sweeps and swirls to the kit's own snare
+    std::array<uint8_t, kNumDrumPieces> notes{}; // what plays each drum
+
+    // Once replaced: how loud its last notes still are.
+    bool              departs = false;
+    float             fade    = 1.0f;
+    std::atomic<bool> faded{ false };
 
     LoadedKit() = default;
     ~LoadedKit()
@@ -562,14 +788,25 @@ void SfzDrumSampler::prepare(double sampleRate, int maxBlockSize)
             sfizz_set_sample_rate(kit->synth, static_cast<float>(sr));
             sfizz_set_samples_per_block(kit->synth, bs);
         }
+        departingBuf_.assign(static_cast<size_t>(bs) * kNumMixerBuses * 2, 0.0f);
 #endif
     }
 
+    // Delay lengths of the synthetic room, prime-ish at 48 kHz.
+    static constexpr float kRoomFrames[4] = { 521.0f, 769.0f, 1093.0f, 1481.0f };
+    for (size_t k = 0; k < roomLen_.size(); ++k)
+        roomLen_[k] = std::clamp(static_cast<int>(kRoomFrames[k] * static_cast<float>(sr) / 48000.0f), 64, kRoomBufSize - 2);
+
+    kitPatience_ = kMaxKitPatience;
+    brush_.prepare(sr);
+    sweepL_.assign(static_cast<size_t>(bs), 0.0f);
+    sweepR_.assign(static_cast<size_t>(bs), 0.0f);
     reset();
 }
 
 void SfzDrumSampler::reset() noexcept
 {
+    brush_.reset();
     sampleClock_ = 0;
     for (auto& h : pieceHistory_)
     {
@@ -609,6 +846,7 @@ void SfzDrumSampler::reset() noexcept
     // silenced by the next render, which holds on to the kit it works with.
     queuedHitCount_ = 0;
     pendingSynthSilence_.store(true, std::memory_order_release);
+    pendingDepartSilence_.store(true, std::memory_order_release);
 #endif
     telemetryActiveVoices_.store(0, std::memory_order_relaxed);
     telemetryCymbalWash_.store(0.0f, std::memory_order_relaxed);
@@ -630,7 +868,9 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
                                          KitKeymap keymapOverride,
                                          uint64_t expectedGen,
                                          bool enforceGen,
-                                         std::string* errorOut)
+                                         std::string* errorOut,
+                                         int stockKitIndex,
+                                         const std::filesystem::path& packDir)
 {
     const auto fail = [&](const std::string& err) -> bool
     {
@@ -640,6 +880,7 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
         if (loadGeneration_.load(std::memory_order_acquire) == expectedGen)
         {
             lastError_ = err;
+            ++failedLoads_;
             dropRequestLocked();
         }
         return false;
@@ -651,7 +892,7 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
         return fail("SFZ file not found: " + sfzPath.u8string());
 
     const std::string pathUtf8 = sfzPath.u8string();
-    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride);
+    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride, packDir);
     if (prep.limitExceeded)
         return fail(!prep.errorMessage.empty() ? prep.errorMessage : "SFZ preprocessing limit exceeded");
 
@@ -667,7 +908,11 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
     const int    configuredBs = maxBlockSize_.load(std::memory_order_acquire);
     sfizz_set_sample_rate(fresh->synth, static_cast<float>(configuredSr));
     sfizz_set_samples_per_block(fresh->synth, configuredBs);
-    sfizz_set_num_voices(fresh->synth, 64);
+    sfizz_set_num_voices(fresh->synth, kKitVoices);
+    // The start of every sample stays in memory; the rest is read from disk while it plays.
+    sfizz_set_preload_size(fresh->synth, static_cast<unsigned int>(kPreloadFrames));
+    sfizz_set_sample_quality(fresh->synth, SFIZZ_PROCESS_LIVE, kSampleQuality);
+    sfizz_set_sample_quality(fresh->synth, SFIZZ_PROCESS_FREEWHEELING, kSampleQuality);
 
     bool ok = false;
     if (prep.alreadyMultiOut)
@@ -685,9 +930,18 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
 
     fresh->keymap      = prep.detectedKeymap;
     fresh->hasRoomBus  = prep.hasRoomBus;
+    fresh->hasRepeats  = prep.hasRoundRobins;
     fresh->regionCount = ok ? sfizz_get_num_regions(fresh->synth) : 0;
     if (fresh->regionCount <= 0)
-        return fail("No playable SFZ regions found in " + sfzPath.filename().u8string());
+        return fail(prep.routedSfzText.find("sample=") != std::string::npos
+                    ? "None of the samples named in " + sfzPath.filename().u8string() + " could be found"
+                    : "No playable SFZ regions found in " + sfzPath.filename().u8string());
+
+    const std::bitset<128> covered = playableNotes(fresh->synth);
+    for (const auto& info : kDrumPieceInfo)
+        fresh->notes[static_cast<size_t>(info.piece)] = noteForPiece(info.piece, fresh->keymap, covered);
+    fresh->sweepGain = measureKit(fresh->synth, fresh->notes[static_cast<size_t>(DrumPiece::Snare)],
+                                  namedAfterBrushes(sfzPath), configuredSr, configuredBs).sweepGain;
 
     std::string label = sfzPath.stem().u8string();
     std::replace(label.begin(), label.end(), '_', ' ');
@@ -697,6 +951,8 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
         std::lock_guard<std::mutex> lock(kitStateMutex_);
         const bool isNewest = (loadGeneration_.load(std::memory_order_acquire) == expectedGen);
         if (enforceGen && !isNewest)
+            return false;
+        if (stockKitIndex >= 0 && ownKit_.load(std::memory_order_relaxed))
             return false;
 
         // prepare() may have run since the synth was configured.
@@ -709,14 +965,26 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
 
         // Every kit that becomes active is also what gets reported and settled on, even when
         // a newer request is already loading; that one then has it to fall back to.
+        // A stock kit is none of that: the project names it by its parameters.
         loadedKitName_ = std::move(label);
-        loadedKitPath_ = pathUtf8;
-        settledKit_    = { pathUtf8, keymapOverride };
+        settledStock_  = stockKitIndex;
+        if (stockKitIndex >= 0)
+        {
+            loadedKitPath_.clear();
+        }
+        else
+        {
+            loadedKitPath_ = pathUtf8;
+            settledKit_    = { pathUtf8, keymapOverride };
+            ownKit_.store(true, std::memory_order_relaxed);
+        }
         lastError_.clear();
         if (isNewest)
             loadingInProgress_ = false;
-        activeKeymap_.store(static_cast<int>(fresh->keymap), std::memory_order_relaxed);
-        previous = activeKit_.exchange(fresh.release());
+        const bool ownNotes = stockKitIndex >= 0 && settledKit_.keymapOverride != KitKeymap::Count;
+        activeKeymap_.store(static_cast<int>(ownNotes ? settledKit_.keymapOverride : fresh->keymap), std::memory_order_relaxed);
+        sfzBrushKit_.store(namedAfterBrushes(sfzPath), std::memory_order_relaxed);
+        previous = swapKitLocked(fresh.release());
     }
     retireKit(previous);
     return true;
@@ -745,6 +1013,21 @@ SfzDrumSampler::LoadedKit* SfzDrumSampler::beginKitRender() noexcept
     }
 }
 
+SfzDrumSampler::LoadedKit* SfzDrumSampler::swapKitLocked(LoadedKit* fresh) noexcept
+{
+    // Its last notes fade if anybody is listening and no other kit is just doing the same.
+    // That is settled before the swap: the very next block may be the first of the fade.
+    LoadedKit* const previous = activeKit_.load();
+    if (previous != nullptr)
+    {
+        LoadedKit* none = nullptr;
+        previous->departs = clockNs() - lastRender_.load(std::memory_order_relaxed) < 100'000'000
+                         && departingKit_.compare_exchange_strong(none, previous);
+    }
+    activeKit_.store(fresh);
+    return previous;
+}
+
 void SfzDrumSampler::retireKit(LoadedKit* kit) noexcept
 {
     if (kit == nullptr)
@@ -752,18 +1035,89 @@ void SfzDrumSampler::retireKit(LoadedKit* kit) noexcept
     // At most the rest of one audio block.
     while (renderingKit_.load() == kit)
         std::this_thread::sleep_for(std::chrono::microseconds(100));
+    if (kit->departs)
+    {
+        // Until it has faded, or not much longer than that if the audio has stopped.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (!kit->faded.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        departingKit_.store(nullptr); // nobody but this thread takes it out
+        while (fadingKit_.load() == kit)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
     delete kit;
+}
+
+SfzDrumSampler::LoadedKit* SfzDrumSampler::holdDepartingKit() noexcept
+{
+    // As in beginKitRender(). The kit stays in its place meanwhile, or another one could take it.
+    LoadedKit* const kit = departingKit_.load();
+    if (kit != nullptr)
+    {
+        fadingKit_.store(kit);
+        if (departingKit_.load() == kit)
+            return kit;
+        fadingKit_.store(nullptr);
+    }
+    return nullptr;
+}
+
+void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
+                                        float* const busL[kNumMixerBuses],
+                                        float* const busR[kNumMixerBuses],
+                                        int numFrames) noexcept
+{
+    LoadedKit* const kit = holdDepartingKit();
+    if (kit == nullptr)
+        return;
+    const auto frames = static_cast<size_t>(numFrames);
+    // It may still have been the active one when this block began.
+    if (kit != justRendered && !kit->faded.load() && departingBuf_.size() >= frames * kNumMixerBuses * 2)
+    {
+        float* chans[kNumMixerBuses * 2];
+        for (size_t c = 0; c < static_cast<size_t>(kNumMixerBuses) * 2; ++c)
+            chans[c] = departingBuf_.data() + c * frames;
+        sfizz_render_block(kit->synth, chans, kNumMixerBuses * 2, numFrames);
+
+        const float step = 1.0f / (kDepartSeconds * static_cast<float>(sampleRate_.load(std::memory_order_relaxed)));
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            float fade = kit->fade;
+            for (size_t n = 0; n < frames; ++n)
+            {
+                fade = std::max(0.0f, fade - step);
+                busL[b][n] += chans[b * 2 + 0][n] * fade * fade;
+                busR[b][n] += chans[b * 2 + 1][n] * fade * fade;
+            }
+        }
+        kit->fade = std::max(0.0f, kit->fade - step * static_cast<float>(numFrames));
+        if (kit->fade <= 0.0f)
+            kit->faded.store(true);
+    }
+    fadingKit_.store(nullptr);
 }
 #endif
 
 void SfzDrumSampler::workerLoop()
 {
+    // The audio thread only leaves its wish for a stock kit; it does not wake anybody up.
+    constexpr auto kStockLook = std::chrono::milliseconds(20);
     std::unique_lock<std::mutex> lock(kitStateMutex_);
     for (;;)
     {
-        workerCv_.wait(lock, [this]() { return workerStop_ || hasPendingLoad_; });
+        const auto due = [this]() { return workerStop_ || hasPendingLoad_ || stockChangeDueLocked(); };
+        if (stockPaths_.empty() || ownKit_.load(std::memory_order_relaxed))
+            workerCv_.wait(lock, [&]() { return due() || (!stockPaths_.empty() && !ownKit_.load(std::memory_order_relaxed)); });
+        else
+            workerCv_.wait_for(lock, kStockLook, due);
         if (workerStop_)
             return;
+        if (!hasPendingLoad_)
+        {
+            if (stockChangeDueLocked())
+                changeStockKit(lock);
+            continue;
+        }
         hasPendingLoad_ = false;
         const KitReference kit = requestedKit_;
         const uint64_t gen = loadGeneration_.load(std::memory_order_acquire);
@@ -771,7 +1125,71 @@ void SfzDrumSampler::workerLoop()
         lock.unlock();
         loadSfzFileInternal(std::filesystem::u8path(kit.path), kit.keymapOverride, gen, true, nullptr);
         lock.lock();
+        settledCv_.notify_all();
     }
+}
+
+bool SfzDrumSampler::stockChangeDueLocked() const noexcept
+{
+    const int wanted = wantedStock_.load(std::memory_order_relaxed);
+    return !stockPaths_.empty() && !ownKit_.load(std::memory_order_relaxed)
+        && wanted >= 0 && wanted < static_cast<int>(stockPaths_.size()) && wanted != settledStock_;
+}
+
+// Loader thread. Lets go of `lock` while it loads.
+void SfzDrumSampler::changeStockKit(std::unique_lock<std::mutex>& lock)
+{
+    const int      kit = wantedStock_.load(std::memory_order_relaxed);
+    const auto     path = stockPaths_[static_cast<size_t>(kit)];
+    const auto     pack = stockPack_;
+    const uint64_t gen  = loadGeneration_.load(std::memory_order_acquire);
+    loadingStock_ = true;
+    lock.unlock();
+    const bool loaded = !path.empty() && loadSfzFileInternal(path, KitKeymap::Count, gen, true, nullptr, kit, pack);
+    lock.lock();
+    loadingStock_ = false;
+    if (static_cast<size_t>(kit) >= stockPaths_.size() || stockPaths_[static_cast<size_t>(kit)] != path)
+    {
+        settledStock_ = -1; // somewhere else by now
+    }
+    else if (!loaded && !ownKit_.load(std::memory_order_relaxed) && loadGeneration_.load(std::memory_order_acquire) == gen)
+    {
+        // Not installed, or damaged: the built-in kit stands in, and nobody tries again.
+        settledStock_  = kit;
+        loadedKitName_ = kBuiltInName;
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+        LoadedKit* const previous = swapKitLocked(nullptr);
+        lock.unlock();
+        retireKit(previous);
+        lock.lock();
+#endif
+    }
+    settledCv_.notify_all();
+}
+
+void SfzDrumSampler::setStockKits(std::vector<std::filesystem::path> sfzPaths, const std::filesystem::path& packDir)
+{
+    if (std::all_of(sfzPaths.begin(), sfzPaths.end(), [](const auto& p) { return p.empty(); }))
+        sfzPaths.clear();
+    std::lock_guard<std::mutex> lock(kitStateMutex_);
+    if (sfzPaths == stockPaths_ && packDir == stockPack_)
+        return;
+    stockPack_    = packDir;
+    stockPaths_   = std::move(sfzPaths);
+    settledStock_ = -1;
+    if (!stockPaths_.empty() && !loaderThread_.joinable())
+        loaderThread_ = std::thread(&SfzDrumSampler::workerLoop, this);
+    workerCv_.notify_one();
+}
+
+bool SfzDrumSampler::waitForKit(std::chrono::milliseconds patience)
+{
+    std::unique_lock<std::mutex> lock(kitStateMutex_);
+    const auto settled = [this]() { return !loadingInProgress_ && !loadingStock_ && !stockChangeDueLocked(); };
+    if (settled())
+        return true;
+    workerCv_.notify_one();
+    return settledCv_.wait_for(lock, patience, settled);
 }
 
 // Ends the async load under way, if any, without its kit: it failed or was superseded.
@@ -781,6 +1199,7 @@ void SfzDrumSampler::dropRequestLocked() noexcept
         settledKit_ = std::move(requestedKit_);
     hasPendingLoad_    = false;
     loadingInProgress_ = false;
+    ownKit_.store(!loadedKitPath_.empty(), std::memory_order_relaxed);
 }
 
 uint64_t SfzDrumSampler::supersedeLoadsLocked() noexcept
@@ -800,6 +1219,7 @@ void SfzDrumSampler::requestKitLocked(KitReference kit, bool isProjectRestore)
     requestIsProjectRestore_ = isProjectRestore;
     loadingInProgress_       = true;
     hasPendingLoad_          = true;
+    ownKit_.store(true, std::memory_order_relaxed);
     workerCv_.notify_one();
 }
 
@@ -849,11 +1269,18 @@ void SfzDrumSampler::unloadSfzKit()
         settledKit_.path.clear();
         if (settledKit_.keymapOverride != KitKeymap::Count)
             activeKeymap_.store(static_cast<int>(settledKit_.keymapOverride), std::memory_order_relaxed);
-        loadedKitName_ = "Built-In Acoustic 4xRR";
         loadedKitPath_.clear();
         lastError_.clear();
+        if (ownKit_.exchange(false, std::memory_order_relaxed))
+            settledStock_ = -1;
+        if (!stockPaths_.empty())
+        {
+            workerCv_.notify_one(); // plays on until the stock kit is there
+            return;
+        }
+        loadedKitName_ = kBuiltInName;
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-        previous = activeKit_.exchange(nullptr);
+        previous = swapKitLocked(nullptr);
 #endif
     }
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
@@ -935,10 +1362,17 @@ SfzDrumSampler::DynamicDecision SfzDrumSampler::computeDynamicLayer(
     return out;
 }
 
-void SfzDrumSampler::triggerHit(DrumPiece piece, float velocity, Limb limb, int delaySamples) noexcept
+void SfzDrumSampler::triggerHit(DrumPiece piece, float velocity, Limb limb, int delaySamples,
+                                float lengthSec, bool offHand) noexcept
 {
     const float clampedVel = std::clamp(velocity, 0.02f, 1.0f);
     const int safeDelay = std::clamp(delaySamples, 0, std::max(0, maxBlockSize_.load(std::memory_order_relaxed) - 1));
+
+    if (piece == DrumPiece::BrushSweep || isSustained(piece))
+    {
+        brush_.sweep(clampedVel, lengthSec > 0.0f ? lengthSec : isSustained(piece) ? 0.9f : 0.3f, snarePan(), safeDelay);
+        return;
+    }
     const DynamicDecision dyn = computeDynamicLayer(piece, clampedVel, limb, safeDelay);
 
     // Defer bus gain scaling & drum-type accumulation envelope updates to the exact
@@ -952,14 +1386,39 @@ void SfzDrumSampler::triggerHit(DrumPiece piece, float velocity, Limb limb, int 
         ae.compGain = dyn.compensatingGain;
     }
 
+    const QueuedHit hit{ safeDelay, piece, clampedVel, offHand, dyn };
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     // Which kit plays this hit, SFZ or built-in, is only known once the block renders.
     if (queuedHitCount_ < kMaxQueuedHits)
-        queuedHits_[static_cast<size_t>(queuedHitCount_++)] = { safeDelay, piece, clampedVel, dyn };
+        queuedHits_[static_cast<size_t>(queuedHitCount_++)] = hit;
 #else
-    // Built-in multi-velocity 4x round-robin acoustic synth kit fallback.
-    triggerSynthVoice(piece, dyn, clampedVel, safeDelay);
+    playBuiltIn(hit);
 #endif
+}
+
+void SfzDrumSampler::setSwirl(const SwirlSpan* spans, int count, double beat, double beatsPerSample) noexcept
+{
+    brush_.setSwirl(spans, count, beat, beatsPerSample, snarePan());
+}
+
+bool SfzDrumSampler::isBrushKit() const noexcept
+{
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    if (activeKit_.load(std::memory_order_acquire) != nullptr)
+        return sfzBrushKit_.load(std::memory_order_relaxed);
+#endif
+    return synthKitStyle_.load(std::memory_order_relaxed) == kBrushTone;
+}
+
+// The built-in kit: sampled brushes when the drummer holds them, else the synthesised drums.
+void SfzDrumSampler::playBuiltIn(const QueuedHit& hit) noexcept
+{
+    const int  tone    = synthKitStyle_.load(std::memory_order_relaxed);
+    const bool brushed = tone == kBrushTone || (brushes_ && tone == kAcousticTone);
+    if (brushed && BrushKit::plays(hit.piece))
+        brush_.strike(hit.piece, hit.velocity, hit.offHand, hit.dyn.roundRobin, hit.dyn.pitchCents, piecePan(hit.piece), hit.delay);
+    else
+        triggerSynthVoice(hit.piece, hit.dyn, hit.velocity, hit.delay);
 }
 
 void SfzDrumSampler::triggerMidiNote(int midiNote, float velocity, int delaySamples) noexcept
@@ -1026,8 +1485,7 @@ void SfzDrumSampler::triggerSynthVoice(DrumPiece piece,
     const float totalCents = dyn.pitchCents + kRrCents[dyn.roundRobin & 3];
     v.pitchRatio = std::pow(2.0f, totalCents / 1200.0f);
 
-    // Natural stereo placement from drummer's perspective based on 3D kit X coordinate.
-    const float pan = std::clamp(getPieceInfo(piece).pos3D.x * 1.15f, -0.75f, 0.75f);
+    const float pan   = piecePan(piece);
     const float angle = (pan + 1.0f) * 0.25f * 3.14159265f;
     v.gainL = std::cos(angle) * v.velocity;
     v.gainR = std::sin(angle) * v.velocity;
@@ -1247,8 +1705,7 @@ void SfzDrumSampler::renderSynthVoices(float* const busL[kNumMixerBuses],
 
 void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
                                            float* const busR[kNumMixerBuses],
-                                           int numFrames,
-                                           bool sfzProvidesRoom) noexcept
+                                           int numFrames) noexcept
 {
     const float accum = accumulationAmt_.load(std::memory_order_relaxed);
     const float sr = static_cast<float>(std::max(8000.0, sampleRate_.load(std::memory_order_relaxed)));
@@ -1261,14 +1718,7 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
     const float sympDecay     = std::exp(-1.0f / (0.095f * sr));
     const float subAlpha      = 1.0f - std::exp(-kTwoPi * 120.0f / sr);
 
-    // 4-line stereo studio drum room FDN prime-ish delay lengths (scaled with SR).
     const float srScale = sr / 48000.0f;
-    const int roomLen[4] = {
-        std::clamp(static_cast<int>(521.0f  * srScale), 64, kRoomBufSize - 2),
-        std::clamp(static_cast<int>(769.0f  * srScale), 64, kRoomBufSize - 2),
-        std::clamp(static_cast<int>(1093.0f * srScale), 64, kRoomBufSize - 2),
-        std::clamp(static_cast<int>(1481.0f * srScale), 64, kRoomBufSize - 2)
-    };
     const int washTap1 = std::clamp(static_cast<int>(211.0f * srScale), 32, kWashBufSize - 2);
     const int washTap2 = std::clamp(static_cast<int>(547.0f * srScale), 32, kWashBufSize - 2);
 
@@ -1342,8 +1792,8 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
                 sL += bleed;
                 sR += bleed;
             }
-            busL[BUS_SNARE][n] = sL;
-            busR[BUS_SNARE][n] = sR;
+            busL[BUS_SNARE][n] = sL + sweepL_[static_cast<size_t>(n)];
+            busR[BUS_SNARE][n] = sR + sweepR_[static_cast<size_t>(n)];
             snareRestrikeEnv_ = 1.0f - (1.0f - snareRestrikeEnv_) * shellRecover;
             snareWireSympathy_ *= sympDecay;
         }
@@ -1395,7 +1845,6 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
         // 7. Studio Drum Room Bus (BUS_ROOM = 6):
         //    If the SFZ kit doesn't supply dedicated room mics, synthesize realistic
         //    4-line Hadamard FDN studio room ambience from all close & overhead buses!
-        if (!sfzProvidesRoom)
         {
             const float kitL = busL[BUS_KICK][n] * 0.30f + busL[BUS_SNARE][n] * 0.55f
                              + busL[BUS_HIHAT][n] * 0.22f + busL[BUS_TOMS][n] * 0.45f
@@ -1405,29 +1854,7 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
                              + busR[BUS_OVERHEADS][n] * 0.40f + busR[BUS_AUX_PERC][n] * 0.25f;
 
             float d[4];
-            for (int k = 0; k < 4; ++k)
-            {
-                const int rIdx = (roomWriteIdx_[static_cast<size_t>(k)] - roomLen[k] + kRoomBufSize) & (kRoomBufSize - 1);
-                const float raw = roomDelay_[static_cast<size_t>(k)][static_cast<size_t>(rIdx)];
-                // Warm studio room high-frequency damping.
-                roomLpState_[static_cast<size_t>(k)] += 0.32f * (raw - roomLpState_[static_cast<size_t>(k)]);
-                d[k] = roomLpState_[static_cast<size_t>(k)];
-            }
-
-            // Orthogonal 4x4 Hadamard feedback matrix (gain 0.5 * 0.62 -> ~0.35s tight drum room).
-            constexpr float g = 0.31f;
-            const float f0 = g * ( d[0] + d[1] + d[2] + d[3]) + kitL * 0.38f;
-            const float f1 = g * ( d[0] - d[1] + d[2] - d[3]) + kitR * 0.38f;
-            const float f2 = g * ( d[0] + d[1] - d[2] - d[3]) + kitL * 0.32f;
-            const float f3 = g * ( d[0] - d[1] - d[2] + d[3]) + kitR * 0.32f;
-            const float fb[4] = { f0, f1, f2, f3 };
-
-            for (int k = 0; k < 4; ++k)
-            {
-                roomDelay_[static_cast<size_t>(k)][static_cast<size_t>(roomWriteIdx_[static_cast<size_t>(k)])] = fb[k];
-                roomWriteIdx_[static_cast<size_t>(k)] = (roomWriteIdx_[static_cast<size_t>(k)] + 1) & (kRoomBufSize - 1);
-            }
-
+            roomTaps(kitL, kitR, d);
             busL[BUS_ROOM][n] += (d[0] + d[2]) * 0.52f;
             busR[BUS_ROOM][n] += (d[1] + d[3]) * 0.52f;
         }
@@ -1435,6 +1862,65 @@ void SfzDrumSampler::applyDrumAccumulation(float* const busL[kNumMixerBuses],
 
     accumEventCount_ = 0;
     telemetryCymbalWash_.store(cymbalWashEnergy_, std::memory_order_relaxed);
+}
+
+// One frame through a small synthetic drum room: four delay lines that feed each other.
+void SfzDrumSampler::roomTaps(float inL, float inR, float (&d)[4]) noexcept
+{
+    for (int k = 0; k < 4; ++k)
+    {
+        const int rIdx = (roomWriteIdx_[static_cast<size_t>(k)] - roomLen_[static_cast<size_t>(k)] + kRoomBufSize) & (kRoomBufSize - 1);
+        const float raw = roomDelay_[static_cast<size_t>(k)][static_cast<size_t>(rIdx)];
+        // Warm studio room high-frequency damping.
+        roomLpState_[static_cast<size_t>(k)] += 0.32f * (raw - roomLpState_[static_cast<size_t>(k)]);
+        d[k] = roomLpState_[static_cast<size_t>(k)];
+    }
+
+    // Orthogonal 4x4 Hadamard feedback matrix (gain 0.5 * 0.62 -> ~0.35s tight drum room).
+    constexpr float g = 0.31f;
+    const float fb[4] = { g * (d[0] + d[1] + d[2] + d[3]) + inL * 0.38f,
+                          g * (d[0] - d[1] + d[2] - d[3]) + inR * 0.38f,
+                          g * (d[0] + d[1] - d[2] - d[3]) + inL * 0.32f,
+                          g * (d[0] - d[1] - d[2] + d[3]) + inR * 0.32f };
+    for (int k = 0; k < 4; ++k)
+    {
+        roomDelay_[static_cast<size_t>(k)][static_cast<size_t>(roomWriteIdx_[static_cast<size_t>(k)])] = fb[k];
+        roomWriteIdx_[static_cast<size_t>(k)] = (roomWriteIdx_[static_cast<size_t>(k)] + 1) & (kRoomBufSize - 1);
+    }
+}
+
+// For a kit that was recorded in a room, with overheads and all: nothing of applyDrumAccumulation()
+// is missing from it. Only GrooveMind's own sweeps and swirls still need to be put into a room.
+void SfzDrumSampler::addSweeps(float* const busL[kNumMixerBuses],
+                               float* const busR[kNumMixerBuses],
+                               int numFrames) noexcept
+{
+    for (int n = 0; n < numFrames; ++n)
+    {
+        const float l = sweepL_[static_cast<size_t>(n)];
+        const float r = sweepR_[static_cast<size_t>(n)];
+        busL[BUS_SNARE][n] += l;
+        busR[BUS_SNARE][n] += r;
+        float d[4];
+        roomTaps(l * 0.55f, r * 0.55f, d);
+        busL[BUS_ROOM][n] += (d[0] + d[2]) * 0.52f;
+        busR[BUS_ROOM][n] += (d[1] + d[3]) * 0.52f;
+    }
+    accumEventCount_ = 0;
+    telemetryCymbalWash_.store(0.0f, std::memory_order_relaxed);
+}
+
+// Plug-in formats seldom say that a host bounces, but its pace does.
+bool SfzDrumSampler::runsAheadOfClock(int numFrames) noexcept
+{
+    const int64_t now     = clockNs();
+    const double  elapsed = static_cast<double>(now - lastRender_.exchange(now, std::memory_order_relaxed)) * 1.0e-9;
+    // Without the block that is asked for now: playing live, a large one comes no earlier than others.
+    lead_         = std::max(0.0, secondsAhead_ - elapsed);
+    secondsAhead_ = lead_ + numFrames / sampleRate_.load(std::memory_order_relaxed);
+    // Once ahead it stays a bounce until the lead is gone.
+    bouncing_ = lead_ > kBounceSeconds || (bouncing_ && lead_ > 0.0);
+    return bouncing_;
 }
 
 void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
@@ -1450,14 +1936,41 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
         std::fill_n(busR[b], numFrames, 0.0f);
     }
 
-    bool renderedBySfizz = false;
-    bool sfzProvidesRoom = false;
+    const bool    bouncing = runsAheadOfClock(numFrames);
+    const int64_t began    = lastRender_.load(std::memory_order_relaxed);
+    bool  renderedBySfizz = false;
+    bool  sfzProvidesRoom = false;
+    bool  sfzRepeats      = false;
+    float sweepGain       = 1.0f;
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
-    if (LoadedKit* const kit = beginKitRender())
+    // A bounce has the time to wait for a kit, and nobody could undo its drums changing late.
+    if (lead_ > kWaitForKitSeconds && kitPatience_ > 0.0)
+    {
+        const int64_t from = clockNs();
+        waitForKit(std::chrono::milliseconds(static_cast<int>(kitPatience_ * 1000.0)));
+        kitPatience_ -= static_cast<double>(clockNs() - from) * 1.0e-9;
+    }
+    kitPatience_ = std::min(kMaxKitPatience, kitPatience_ + kPatiencePerSecond * numFrames / sampleRate_.load(std::memory_order_relaxed));
+    // After a reset(), a kit that is on its way out by now has nothing more to say. One that is replaced
+    // during this block has: it plays what came after the reset.
+    if (pendingDepartSilence_.exchange(false, std::memory_order_acq_rel))
+    {
+        if (LoadedKit* const departing = holdDepartingKit())
+            departing->faded.store(true);
+        fadingKit_.store(nullptr);
+    }
+    LoadedKit* const kit = beginKitRender();
+    if (kit != nullptr)
     {
         if (pendingSynthSilence_.exchange(false, std::memory_order_acq_rel))
             sfizz_all_sound_off(kit->synth);
+        // A bounce can be faster than the disk. The engine then waits for the rest of a sample
+        // instead of cutting it short, which it must never do while the host plays live.
+        if (bouncing)
+            sfizz_enable_freewheeling(kit->synth);
+        else
+            sfizz_disable_freewheeling(kit->synth);
         if (numFrames <= maxBlockSize_.load(std::memory_order_acquire))
         {
             // Dispatch delay-ordered queued hits into dusk-fizz.
@@ -1468,9 +1981,10 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
             for (int i = 0; i < queuedHitCount_; ++i)
             {
                 const auto& hit = queuedHits_[static_cast<size_t>(i)];
+                // A kit without repeats gets variety from its neighbouring layers instead.
                 sfizz_send_hd_note_on(kit->synth, std::clamp(hit.delay, 0, numFrames - 1),
-                                      static_cast<int>(pieceToMidiNote(hit.piece, kit->keymap)),
-                                      hit.dyn.triggeredVel);
+                                      static_cast<int>(kit->notes[static_cast<size_t>(hit.piece)]),
+                                      kit->hasRepeats ? hit.velocity : hit.dyn.triggeredVel);
             }
             queuedHitCount_ = 0;
 
@@ -1483,6 +1997,8 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
             sfizz_render_block(kit->synth, chans, kNumMixerBuses * 2, numFrames);
             telemetryActiveVoices_.store(sfizz_get_num_active_voices(kit->synth), std::memory_order_relaxed);
             sfzProvidesRoom = kit->hasRoomBus;
+            sfzRepeats      = kit->hasRepeats;
+            sweepGain       = kit->sweepGain;
             renderedBySfizz = true;
         }
     }
@@ -1491,19 +2007,59 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
         // Built-in multi-velocity 4x round-robin acoustic synth kit fallback.
         for (int i = 0; i < queuedHitCount_; ++i)
         {
-            const auto& hit = queuedHits_[static_cast<size_t>(i)];
-            triggerSynthVoice(hit.piece, hit.dyn, hit.velocity, hit.delay);
+            playBuiltIn(queuedHits_[static_cast<size_t>(i)]);
         }
         queuedHitCount_ = 0;
     }
-    renderingKit_.store(nullptr);
 #endif
 
     if (!renderedBySfizz)
         renderSynthVoices(busL, busR, numFrames);
 
-    applyDrumAccumulation(busL, busR, numFrames, sfzProvidesRoom);
+    std::fill_n(sweepL_.begin(), numFrames, 0.0f);
+    std::fill_n(sweepR_.begin(), numFrames, 0.0f);
+    brush_.render(busL, busR, sweepL_.data(), sweepR_.data(), numFrames);
+    if (sweepGain != 1.0f)
+    {
+        for (int n = 0; n < numFrames; ++n)
+        {
+            sweepL_[static_cast<size_t>(n)] *= sweepGain;
+            sweepR_[static_cast<size_t>(n)] *= sweepGain;
+        }
+    }
+    if (const int strokes = brush_.activeVoices(); strokes > 0)
+        telemetryActiveVoices_.fetch_add(strokes, std::memory_order_relaxed);
+
+    if (sfzRepeats) // their hits went out as loud as they were meant
+        for (int i = 0; i < accumEventCount_; ++i)
+            accumEvents_[static_cast<size_t>(i)].compGain = 1.0f;
+    if (sfzProvidesRoom)
+        addSweeps(busL, busR, numFrames);
+    else
+        applyDrumAccumulation(busL, busR, numFrames);
+    if (!renderedBySfizz)
+    {
+        // The built-in kit is balanced here: a flat mixer has to do for every kit.
+        for (int b = 0; b < kNumMixerBuses; ++b)
+        {
+            const float gain = kBuiltInGain[static_cast<size_t>(b)];
+            for (int n = 0; n < numFrames; ++n)
+            {
+                busL[b][n] *= gain;
+                busR[b][n] *= gain;
+            }
+        }
+    }
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    renderDepartingKit(kit, busL, busR, numFrames);
+    renderingKit_.store(nullptr);
+#endif
     sampleClock_ += numFrames;
+
+    // A bounce that took longer than its block lasts has waited for the disk or for a kit. That
+    // is no sign of the host slowing down.
+    if (const int64_t now = clockNs(); bouncing && static_cast<double>(now - began) * 1.0e-9 > numFrames / sampleRate_.load(std::memory_order_relaxed))
+        lastRender_.store(now, std::memory_order_relaxed);
 }
 
 SfzSamplerTelemetry SfzDrumSampler::getTelemetry() const
@@ -1516,19 +2072,22 @@ SfzSamplerTelemetry SfzDrumSampler::getTelemetry() const
 
     std::lock_guard<std::mutex> lock(kitStateMutex_);
     t.activeKeymap      = static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed));
-    t.loadingInProgress = loadingInProgress_;
-    t.kitName           = loadedKitName_;
+    t.loadingInProgress = loadingInProgress_ || loadingStock_ || stockChangeDueLocked();
+        t.kitName           = loadedKitName_;
     t.kitPath           = loadedKitPath_;
     t.lastError         = lastError_;
+    t.failedLoads       = failedLoads_;
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     t.duskFizzAvailable = true;
     if (const LoadedKit* const kit = activeKit_.load())
     {
         t.sfzLoaded          = true;
+        t.stockKit           = ownKit_.load(std::memory_order_relaxed) ? -1 : settledStock_;
         t.regionCount        = kit->regionCount;
         t.autoRoutedMultiOut = kit->autoRouted;
     }
 #endif
+    t.brushKit = isBrushKit();
     return t;
 }
 

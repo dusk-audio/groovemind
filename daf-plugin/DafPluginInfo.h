@@ -16,12 +16,23 @@
 #define DAF_VST3_CROSS_PLATFORM_UID
 
 // Multi-output procedural drum workstation topology:
-//   • 2 audio inputs  (1 stereo sidechain bus for Follow Mode analysis)
+//   • 2 audio inputs  (1 stereo side chain: the track to follow)
 //   • 16 audio outputs (8 stereo buses: Main, Kick, Snare, Hi-Hat, Toms, OH, Room, Aux/Perc)
 // Note: DAF_PLUGIN_EXTRA_IO is intentionally omitted for 8-bus multi-out because
 // DAF's VST3 variable-IO guard rejects numOutputs != 1 when enabled.
+//
+// The Audio Unit is the exception. DAF gives it one output bus for everything, and Logic Pro does
+// not list an instrument that only plays 16 channels at once. So it starts out in stereo (Main, the
+// full mix) and offers the 16 channels as an extra layout. That entry has to stay: the wrapper
+// sizes the output array it hands to run() by the widest layout. Only DAF's AU main file is
+// compiled with DAF_PLUGIN_TARGET_AU, and nothing GrooveMind shares with it depends on the count.
 #define DAF_PLUGIN_NUM_INPUTS         2
-#define DAF_PLUGIN_NUM_OUTPUTS        16
+#ifdef DAF_PLUGIN_TARGET_AU
+# define DAF_PLUGIN_NUM_OUTPUTS       2
+# define DAF_PLUGIN_EXTRA_IO          { 0, 2 }, { 2, 16 },
+#else
+# define DAF_PLUGIN_NUM_OUTPUTS       16
+#endif
 #define DAF_PLUGIN_IS_SYNTH           1
 #define DAF_PLUGIN_AU_TYPE            aumu
 #define DAF_PLUGIN_IS_RT_SAFE         1
@@ -31,8 +42,8 @@
 #define DAF_UI_USE_CUSTOM             1
 #define DAF_UI_CUSTOM_INCLUDE_PATH    "DearImGui.hpp"
 #define DAF_UI_CUSTOM_WIDGET_TYPE     DGL_NAMESPACE::ImGuiTopLevelWidget
-#define DAF_UI_DEFAULT_WIDTH          1080
-#define DAF_UI_DEFAULT_HEIGHT         680
+#define DAF_UI_DEFAULT_WIDTH          1000
+#define DAF_UI_DEFAULT_HEIGHT         620
 #define DAF_UI_USER_RESIZABLE         1
 #define DAF_UI_FILE_BROWSER           1
 

@@ -12,13 +12,17 @@
 //     kick sub ducking, hi-hat choke smoothing, studio room ambience).
 //   • Glitch-free background kit loading + atomic pointer swap.
 //   • Built-in multi-velocity 4x round-robin acoustic synth fallback kit.
+//   • Sweeps and swirls from the built-in brushes under every kit: no sampled kit can have a
+//     swirl that fits the song's tempo.
 
 #pragma once
 
+#include "BrushKit.hpp"
 #include "DrumTypes.hpp"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -47,15 +51,19 @@ struct SfzSamplerTelemetry
     float       cymbalWashLevel    = 0.0f;
     KitKeymap   activeKeymap       = KitKeymap::GM;
     bool        autoRoutedMultiOut = false;
+    bool        brushKit           = false; // the loaded kit was recorded with brushes
+    int         stockKit           = -1;    // which of GrooveMind's own kits plays, if it is one
     std::string kitName;
     std::string kitPath;
     std::string lastError;
+    uint32_t    failedLoads        = 0;     // so far: the same error may come twice
 };
 
 struct SfzPreprocessResult
 {
     bool        alreadyMultiOut = false;
     bool        hasRoomBus      = false;
+    bool        hasRoundRobins  = false;
     bool        limitExceeded   = false;
     KitKeymap   detectedKeymap  = KitKeymap::GM;
     std::string routedSfzText;
@@ -89,6 +97,17 @@ public:
                           KitKeymap keymapOverride = KitKeymap::Count);
     void unloadSfzKit();
 
+    // GrooveMind's own kits, by StockKit: where their SFZ files are, empty where one is not
+    // installed. One of them plays whenever no other SFZ kit is loaded. They load without anybody
+    // choosing the file, so they may only include others from `packDir`. Non-RT.
+    void setStockKits(std::vector<std::filesystem::path> sfzPaths, const std::filesystem::path& packDir);
+    // RT-safe: which one. The loader thread gets it; the kit before it plays on until it is there.
+    void selectStockKit(int kit) noexcept                { wantedStock_.store(kit, std::memory_order_relaxed); }
+    // Whether the kit that was asked for plays, or cannot. Waits for it that long. Non-RT.
+    bool waitForKit(std::chrono::milliseconds patience);
+    // Whether an SFZ kit other than GrooveMind's own is in use.
+    bool hasOwnKit() const noexcept                      { return ownKit_.load(std::memory_order_relaxed); }
+
     // Restore a project's kit path (empty = built-in kit) and keymap override (Count =
     // auto-detect), in any order. The kit is loaded like above, except that a project goes
     // on naming its own kit when that cannot be loaded (its drive may be offline), where a
@@ -105,11 +124,24 @@ public:
     KitKeymap keymap() const noexcept                    { return static_cast<KitKeymap>(activeKeymap_.load(std::memory_order_relaxed)); }
     void  setSynthKitTone(int kitStyleIndex) noexcept    { synthKitStyle_.store(std::clamp(kitStyleIndex, 0, 3), std::memory_order_relaxed); }
 
+    // Whether the drummer holds brushes: the built-in acoustic kit is then played with them.
+    // Audio thread.
+    void setBrushes(bool brushes) noexcept               { brushes_ = brushes; }
+    // Whether the kit in use, built-in or loaded, is a brush kit.
+    bool isBrushKit() const noexcept;
+
     // RT-safe: trigger a drum hit at sample offset `delaySamples` within the upcoming block.
+    // A sweep takes `lengthSec`. `offHand` is the hand that does not lead.
     void triggerHit(DrumPiece piece,
                     float velocity,
                     Limb limb,
-                    int delaySamples) noexcept;
+                    int delaySamples,
+                    float lengthSec = 0.0f,
+                    bool offHand = false) noexcept;
+
+    // RT-safe: where a hand stirs, for the renderBlock() that follows. It starts at `beat` on the
+    // song's clock and moves on by `beatsPerSample`.
+    void setSwirl(const SwirlSpan* spans, int count, double beat, double beatsPerSample) noexcept;
 
     // RT-safe: trigger from an external MIDI note number.
     void triggerMidiNote(int midiNote, float velocity, int delaySamples) noexcept;
@@ -129,8 +161,10 @@ public:
     KitKeymap   getPersistedKeymapOverride() const;
 
     // Exposed static helper for unit testing SFZ multi-out preprocessing.
+    // With `packDir`, an #include that leads out of that folder is refused.
     static SfzPreprocessResult preprocessDrumSfz(const std::filesystem::path& sfzPath,
-                                                 KitKeymap keymapOverride = KitKeymap::Count);
+                                                 KitKeymap keymapOverride = KitKeymap::Count,
+                                                 const std::filesystem::path& packDir = {});
 
 private:
     struct PieceHitHistory
@@ -183,6 +217,7 @@ private:
         int             delay    = 0;
         DrumPiece       piece    = DrumPiece::Kick;
         float           velocity = 0.75f;
+        bool            offHand  = false;
         DynamicDecision dyn{};
     };
 
@@ -205,7 +240,11 @@ private:
                              KitKeymap keymapOverride,
                              uint64_t expectedGen,
                              bool enforceGen,
-                             std::string* errorOut);
+                             std::string* errorOut,
+                             int stockKit = -1,
+                             const std::filesystem::path& packDir = {});
+    bool stockChangeDueLocked() const noexcept;
+    void changeStockKit(std::unique_lock<std::mutex>& lock);
     void workerLoop();
     // The *Locked functions need kitStateMutex_ held.
     const KitReference& persistedKitLocked() const noexcept { return loadingInProgress_ ? requestedKit_ : settledKit_; }
@@ -213,14 +252,19 @@ private:
     uint64_t supersedeLoadsLocked() noexcept;
     void requestKitLocked(KitReference kit, bool isProjectRestore);
     DynamicDecision computeDynamicLayer(DrumPiece piece, float velocity, Limb limb, int delaySamples) noexcept;
+    void playBuiltIn(const QueuedHit& hit) noexcept;
     void triggerSynthVoice(DrumPiece piece, const DynamicDecision& dyn, float intendedVel, int delaySamples) noexcept;
     void renderSynthVoices(float* const busL[kNumMixerBuses],
                            float* const busR[kNumMixerBuses],
                            int numFrames) noexcept;
     void applyDrumAccumulation(float* const busL[kNumMixerBuses],
                                float* const busR[kNumMixerBuses],
-                               int numFrames,
-                               bool sfzProvidesRoom) noexcept;
+                               int numFrames) noexcept;
+    void addSweeps(float* const busL[kNumMixerBuses],
+                   float* const busR[kNumMixerBuses],
+                   int numFrames) noexcept;
+    void roomTaps(float inL, float inR, float (&taps)[4]) noexcept;
+    bool runsAheadOfClock(int numFrames) noexcept;
 
     std::atomic<double> sampleRate_    { 48000.0 };
     std::atomic<int>    maxBlockSize_  { 1024 };
@@ -259,10 +303,25 @@ private:
 
     std::array<std::array<float, kRoomBufSize>, 4> roomDelay_{};
     std::array<int, 4>   roomWriteIdx_{};
+    std::array<int, 4>   roomLen_{ 521, 769, 1093, 1481 };
+
+    // How far rendering has got ahead of real time, on the audio thread. Others only read when
+    // that was last at work.
+    std::atomic<int64_t> lastRender_{ 0 }; // ns on the steady clock
+    double secondsAhead_ = 0.0;  // once the block under way has been rendered
+    double lead_         = 0.0;  // when it was asked for
+    bool   bouncing_     = false;
+    double kitPatience_  = 0.0; // seconds a bounce may still wait for kits
     std::array<float, 4> roomLpState_{};
 
     // Built-in 4x-RR multi-velocity acoustic drum synth fallback kit.
     std::array<SynthVoice, kMaxSynthVoices> synthVoices_{};
+
+    // Brushes: strokes for the built-in kit, sweeps and swirls for any. The latter are rendered
+    // apart, as the snare bus is scaled hit by hit and a steady sound would show that.
+    BrushKit           brush_;
+    bool               brushes_ = false;
+    std::vector<float> sweepL_, sweepR_;
 
     // RT telemetry atomics.
     std::atomic<int>   telemetryActiveVoices_{ 0 };
@@ -277,11 +336,26 @@ private:
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
     struct LoadedKit;
     LoadedKit* beginKitRender() noexcept;
+    // The new kit in, the old one out: hand it to retireKit() once the lock is free.
+    LoadedKit* swapKitLocked(LoadedKit* fresh) noexcept;
     void       retireKit(LoadedKit* kit) noexcept;
+    // Audio thread: the departing kit, kept alive until fadingKit_ is cleared again.
+    LoadedKit* holdDepartingKit() noexcept;
+    void       renderDepartingKit(const LoadedKit* justRendered,
+                                  float* const busL[kNumMixerBuses],
+                                  float* const busR[kNumMixerBuses],
+                                  int numFrames) noexcept;
 
     std::atomic<LoadedKit*> activeKit_{ nullptr };    // changed only under kitStateMutex_
+    std::atomic<bool>       sfzBrushKit_{ false };    // ... and so is this, for the kit in it
     std::atomic<LoadedKit*> renderingKit_{ nullptr }; // changed only by the audio thread
+    // The replaced kit while its last notes fade. swapKitLocked() puts it in and retireKit() takes it
+    // out; the audio thread announces that it uses it in fadingKit_, as it does with renderingKit_.
+    std::atomic<LoadedKit*> departingKit_{ nullptr };
+    std::atomic<LoadedKit*> fadingKit_{ nullptr };
+    std::vector<float>      departingBuf_;            // audio thread
     std::atomic<bool>       pendingSynthSilence_{ false };
+    std::atomic<bool>       pendingDepartSilence_{ false };
 
     static constexpr int kMaxQueuedHits = 256;
     std::array<QueuedHit, kMaxQueuedHits> queuedHits_{};
@@ -296,14 +370,22 @@ private:
     std::string             loadedKitName_{ "Built-In Acoustic 4xRR" };
     std::string             loadedKitPath_;
     std::string             lastError_;
+    uint32_t                failedLoads_             = 0;
     KitReference            settledKit_;                  // named by project state while no load runs
     KitReference            requestedKit_;                // named by it during a load
     bool                    requestIsProjectRestore_ = false;
     bool                    loadingInProgress_       = false;
     bool                    hasPendingLoad_          = false;
     bool                    workerStop_              = false;
+    std::vector<std::filesystem::path> stockPaths_;       // empty until any stock kit is installed
+    std::filesystem::path              stockPack_;        // the folder of their pack
+    int                     settledStock_            = -1; // the stock kit in use, or that failed to load
+    bool                    loadingStock_            = false;
+    std::atomic<int>        wantedStock_{ -1 };           // the audio thread's wish, if it has one yet
+    std::atomic<bool>       ownKit_{ false };             // an SFZ kit of the user's is loaded or on its way
     std::atomic<uint64_t>   loadGeneration_{ 0 };         // also read unlocked to abandon stale loads
     std::condition_variable workerCv_;
+    std::condition_variable settledCv_;                   // a load has ended
     std::thread             loaderThread_;
 };
 

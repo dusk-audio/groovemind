@@ -3,8 +3,8 @@
 
 #include "ExpansionManager.hpp"
 #include "MiniJson.hpp"
+#include "PackPath.hpp"
 
-#include <algorithm>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -74,8 +74,24 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
         {
             const std::string rel = item.asString();
             if (rel.empty()) continue;
-            if (styles.loadExpansionJson(pakDir / std::filesystem::u8path(rel)))
+            if (styles.loadExpansionJson(pakDir / std::filesystem::u8path(rel), nullptr, pakDir))
                 ++info.stylesAdded;
+        }
+    }
+
+    // Recorded fills for styles of this pack or built-in ones
+    if (const auto& arr = doc["fills"]; arr.isArray())
+    {
+        for (const auto& item : arr.asArray())
+        {
+            RecordedFillPool pool;
+            if (!item["styles"].isArray() || !pool.load(fillPoolPath(pakDir, item["pool"].asString())))
+                continue;
+            bool wanted = false;
+            for (const auto& style : item["styles"].asArray())
+                wanted |= styles.addFills(style.asString(), pool);
+            if (wanted)
+                info.fillsAdded += static_cast<int>(pool.fills.size());
         }
     }
 
@@ -120,6 +136,25 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
             std::error_code ec;
             if (!std::filesystem::is_regular_file(sfzPath, ec))
                 continue;
+
+            // GrooveMind's own kits are chosen by parameter, not from the list of SFZ kits. They load
+            // without anybody asking for that file, so it has to be one of the pack's.
+            if (info.id == kStockKitPackId)
+            {
+                if (!liesIn(pakDir, sfzPath))
+                    continue;
+                stockKits_.resize(kNumKits);
+                stockKitPack_ = pakDir;
+                for (int k = 1; k < kNumKits; ++k)
+                {
+                    if (sfzPath.filename() == kStockKits[static_cast<size_t>(k)].file)
+                    {
+                        stockKits_[static_cast<size_t>(k)] = sfzPath;
+                        ++info.kitsAdded;
+                    }
+                }
+                continue;
+            }
 
             // String-form entries (and object entries without an explicit keymap)
             // use the same path-based hint as automatic discovery, while explicit
