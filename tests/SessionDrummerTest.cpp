@@ -1470,6 +1470,38 @@ void testEditorShowsWhatIsPlayed()
     }
 }
 
+// Without the session player the region in view has the same bars as playback, fills and crashes included.
+void testRegionWithoutSession()
+{
+    for (const float fillMode : { 0.0f, 2.0f }) // auto, off
+    {
+        auto engine = std::make_unique<DrummerEngine>();
+        engine->setParameter(PARAM_SESSION_MODE, 0.0f);
+        engine->setParameter(PARAM_FILL_MODE, fillMode);
+        Host host(*engine);
+        int fills = 0, crashes = 0, same = 0, bars = 0;
+        const auto region = engine->composeRegion(engine->getSessionRegionPlan(0));
+        for (const auto& bar : region)
+        {
+            host.play(4.0 * bar.barIndex, 4.0 * bar.barIndex + 1.0);
+            const auto heard = engine->getDisplayBarSnapshot();
+            std::set<std::pair<int, DrumPiece>> inView, played;
+            for (int i = 0; i < bar.count; ++i)
+                inView.emplace(bar.events[static_cast<size_t>(i)].stepIndex, bar.events[static_cast<size_t>(i)].piece);
+            for (int i = 0; i < heard.count; ++i)
+                played.emplace(heard.events[static_cast<size_t>(i)].stepIndex, heard.events[static_cast<size_t>(i)].piece);
+            ++bars;
+            same    += heard.barIndex == bar.barIndex && inView == played ? 1 : 0;
+            fills   += bar.isFillBar ? 1 : 0;
+            crashes += std::any_of(played.begin(), played.end(), [](const auto& hit) { return hit.first == 0 && getPieceInfo(hit.second).family == DrumFamily::Cymbal; }) ? 1 : 0;
+            host.play(4.0 * bar.barIndex + 1.0, 4.0 * bar.barIndex + 4.0);
+        }
+        check(bars >= 8 && same == bars, "The region without a session player is what plays: " + std::to_string(same) + " of " + std::to_string(bars));
+        // After a fill down to the floor tom no hand is back in time for the crash.
+        check(fills == (fillMode == 0.0f ? bars / 4 : 0) && (fills > 0 || crashes > 0), "... with a fill in every fourth bar, if there are any: " + std::to_string(fills) + " and " + std::to_string(crashes) + " crashes");
+    }
+}
+
 // Same hits, each once, no further apart than `tolerance` beats.
 bool sameHits(std::vector<PlayedHit> a, std::vector<PlayedHit> b, double tolerance)
 {
@@ -2372,8 +2404,10 @@ struct PoolPack
 {
     std::filesystem::path dir = std::filesystem::temp_directory_path() / "groovemind_test_recorded_pack";
 
-    explicit PoolPack(const std::string& fills)
+    explicit PoolPack(const std::string& fills, const char* name = nullptr)
     {
+        if (name != nullptr)
+            dir = std::filesystem::temp_directory_path() / name;
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir / "styles");
         std::filesystem::create_directories(dir / "fills");
@@ -2531,6 +2565,29 @@ void testRecordedFillChoice()
 }
 
 // How a fill gets from a pack into a bar: a style of the pack's own, or built-in styles.
+// What is known about a captured hit decides what the hands and feet do with it when it is played again.
+void testCapturedFillsAreSaved()
+{
+    const PoolPack pack(playedFill(1, 120, "[0, 38, 127, 0.26, 38, 32, 0.5, 45, 100, 0.74, 43, 127]"));
+    auto engine = std::make_unique<DrummerEngine>();
+    check(engine->styles().addFills("rock", pack.pool()), "Rock takes the fill");
+    engine->setParameter(PARAM_STYLE, static_cast<float>(kRock));
+    engine->setParameter(PARAM_REGION_LENGTH, 0.0f);
+    engine->setParameter(PARAM_FILL_LENGTH, 0.0f); // one beat
+    engine->setParameter(PARAM_FILL_AMOUNT, 1.0f);
+    Host host(*engine);
+    host.play(0.0, 16.0);
+    EngineCommand capture{};
+    capture.kind = EngineCommandKind::CaptureLiveLoop;
+    engine->postCommand(capture);
+    host.play(16.0, 17.0);
+    const auto json = engine->serializeWorkstationStateJson();
+    for (const char* flag : { "\"an\":true", "\"ap\":true" })
+        check(json.find(flag) != std::string::npos, std::string("The loop has hits with ") + flag);
+    auto restored = std::make_unique<DrummerEngine>();
+    check(restored->applyWorkstationStateJson(json) && restored->serializeWorkstationStateJson() == json, "A captured loop is saved with all that is known about its hits");
+}
+
 void testRecordedFillsOfPacks()
 {
     const PoolPack pack(playedFill(1, 120, "[0, 38, 127, 0.26, 38, 32, 0.5, 45, 100, 0.74, 43, 127]"));
@@ -2538,10 +2595,17 @@ void testRecordedFillsOfPacks()
         "{ \"id\": \"own\", \"name\": \"Own\", \"kick_weights\": [1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0],"
         "  \"snare_weights\": [0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0], \"ostinato_weights\": [1,0,1,0,1,0,1,0,1,0,1,0,1,0,1,0],"
         "  \"session\": { \"recorded_fills\": \"pool.json\" } }");
+    // One that lies deeper still means the fills of its pack, and a link is no way out of it.
+    std::filesystem::create_directories(pack.dir / "styles" / "more");
+    pack.write("styles/more/deep.json", "{ \"id\": \"deep\", \"name\": \"Deep\", \"session\": { \"recorded_fills\": \"pool.json\" } }");
+    const PoolPack elsewhere(playedFill(1, 120, "[0, 38, 127]"), "groovemind_test_recorded_elsewhere");
+    std::error_code noLink;
+    std::filesystem::create_symlink(elsewhere.dir / "fills" / "pool.json", pack.dir / "fills" / "link.json", noLink);
     pack.write("styles/lost.json", "{ \"id\": \"lost\", \"name\": \"Lost\", \"session\": { \"recorded_fills\": \"none.json\" } }");
     pack.write("manifest.json",
-        "{ \"id\": \"test.fills\", \"name\": \"Fills\", \"styles\": [\"styles/own.json\", \"styles/lost.json\"],"
-        "  \"fills\": [ { \"pool\": \"pool.json\", \"styles\": [\"rock\", \"nobody\"] }, { \"pool\": \"../pool.json\", \"styles\": [\"pop\"] } ] }");
+        "{ \"id\": \"test.fills\", \"name\": \"Fills\", \"styles\": [\"styles/own.json\", \"styles/lost.json\", \"styles/more/deep.json\"],"
+        "  \"fills\": [ { \"pool\": \"pool.json\", \"styles\": [\"rock\", \"nobody\"] }, { \"pool\": \"../pool.json\", \"styles\": [\"pop\"] },"
+        "  { \"pool\": \"link.json\", \"styles\": [\"pop\"] } ] }");
     StyleLibrary styles;
     DrummerLibrary drummers;
     ExpansionManager packs;
@@ -2550,6 +2614,7 @@ void testRecordedFillsOfPacks()
     const StyleModel& rock = styles.get(kRock);
     check(own.recordedFills && rock.recordedFills && !styles.get(styles.findById("pop")).recordedFills
               && !styles.get(styles.findById("lost")).recordedFills, "The styles named have it, the others make up their own");
+    check(styles.get(std::max(0, styles.findById("deep"))).recordedFills != nullptr, "A style finds the fills of its pack from any folder");
     if (!own.recordedFills || !rock.recordedFills)
         return;
 
@@ -2742,11 +2807,13 @@ int main()
     testRecordedFillPools();
     testRecordedFillChoice();
     testRecordedFillsOfPacks();
+    testCapturedFillsAreSaved();
     testGmdFillsPack();
     testFillEndPresets();
     testFillsLeaveRoomForTheLanding();
     testRegenerateAndFillLock();
     testRegionPlanAndExport();
+    testRegionWithoutSession();
     testEditorShowsWhatIsPlayed();
     testEveryHitPlaysOnce();
     testDownbeatsSurviveRounding();

@@ -195,6 +195,17 @@ ArrangerBarDecision SongArranger::evaluateBar(int absoluteBar) const noexcept
     return out;
 }
 
+void applyFreePlay(CompositionContext& ctx) noexcept
+{
+    ctx.barInSection = ctx.barIndex;
+    if (ctx.session.enabled)
+        return;
+    if (ctx.session.autoFills && (ctx.barIndex % 4) == 3)
+        ctx.fillActive = true;
+    if ((ctx.barIndex % 4) == 0 && ctx.barIndex > 0)
+        ctx.crashOnDownbeat = true;
+}
+
 void applyArrangerDecision(CompositionContext& ctx, const ArrangerBarDecision& dec) noexcept
 {
     ctx.sectionIndex    = dec.sectionIndex;

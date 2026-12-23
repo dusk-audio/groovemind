@@ -121,8 +121,10 @@ public:
     const StyleModel& get(int index) const noexcept;
     int findById(const std::string& id) const noexcept;
 
-    // Load an expansion StyleModel JSON file (non-RT).
-    bool loadExpansionJson(const std::filesystem::path& filePath, std::string* errorOut = nullptr);
+    // Load an expansion StyleModel JSON file (non-RT). `packDir` is the pack its recorded fills are in;
+    // without it, the folder above the one of the file.
+    bool loadExpansionJson(const std::filesystem::path& filePath, std::string* errorOut = nullptr,
+                           const std::filesystem::path& packDir = {});
     bool addStyle(const StyleModel& model);
 
     // Give a style recorded fills, on top of those it has (non-RT). False if there is no such style.

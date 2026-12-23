@@ -89,7 +89,7 @@ struct RecordedFillChoice
 // The fill to play: all of one, or the last beats of a longer one. `draw` [0..1) picks.
 RecordedFillChoice chooseRecordedFill(const RecordedFillPool& pool, const RecordedFillRequest& request, float draw) noexcept;
 
-// Path of `name` in the fills folder of a pack, empty if the name points anywhere else.
+// Path of `name` in the fills folder of a pack, empty if there is no such file or it is really somewhere else.
 std::filesystem::path fillPoolPath(const std::filesystem::path& packDir, const std::string& name);
 
 } // namespace groovemind

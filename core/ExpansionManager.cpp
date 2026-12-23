@@ -3,26 +3,14 @@
 
 #include "ExpansionManager.hpp"
 #include "MiniJson.hpp"
+#include "PackPath.hpp"
 
-#include <algorithm>
 #include <fstream>
 #include <set>
 #include <sstream>
 
 namespace groovemind
 {
-
-namespace
-{
-// Whether `file` is in `dir`, wherever dots and links in its path lead.
-bool liesIn(const std::filesystem::path& dir, const std::filesystem::path& file)
-{
-    std::error_code noDir, noFile;
-    const auto from = std::filesystem::canonical(dir, noDir);
-    const auto at   = std::filesystem::canonical(file, noFile);
-    return !noDir && !noFile && std::mismatch(from.begin(), from.end(), at.begin(), at.end()).first == from.end();
-}
-} // namespace
 
 int ExpansionManager::scanDirectory(const std::filesystem::path& expansionsDir,
                                     StyleLibrary& styles,
@@ -86,7 +74,7 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
         {
             const std::string rel = item.asString();
             if (rel.empty()) continue;
-            if (styles.loadExpansionJson(pakDir / std::filesystem::u8path(rel)))
+            if (styles.loadExpansionJson(pakDir / std::filesystem::u8path(rel), nullptr, pakDir))
                 ++info.stylesAdded;
         }
     }
@@ -156,6 +144,7 @@ bool ExpansionManager::loadMiniPak(const std::filesystem::path& pakDir,
                 if (!liesIn(pakDir, sfzPath))
                     continue;
                 stockKits_.resize(kNumKits);
+                stockKitPack_ = pakDir;
                 for (int k = 1; k < kNumKits; ++k)
                 {
                     if (sfzPath.filename() == kStockKits[static_cast<size_t>(k)].file)

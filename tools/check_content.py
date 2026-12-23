@@ -55,7 +55,11 @@ def main(argv=None):
     try:
         git("rev-parse", "--git-dir")
     except (OSError, subprocess.CalledProcessError) as exc:
-        print("content policy: skipped, no git checkout (%s)" % exc)
+        if (ROOT / ".git").exists():
+            why = (getattr(exc, "stderr", None) or b"").decode("utf-8", "replace").strip() or exc
+            print("content policy: not checked, git cannot read this checkout: %s" % why)
+            return 2
+        print("content policy: skipped, no git checkout")
         return 0
     try:
         if args.history is None:

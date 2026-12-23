@@ -88,6 +88,10 @@ private:
 // Put what the arranger dictates for a bar on top of the global settings in `ctx`.
 void applyArrangerDecision(CompositionContext& ctx, const ArrangerBarDecision& dec) noexcept;
 
+// What takes its place while there is no arranger. Without a session player either, every fourth bar ends
+// on a fill and the one after it begins with a crash.
+void applyFreePlay(CompositionContext& ctx) noexcept;
+
 // Session player: find ctx's bar in its region (the arranger part, or a phrase of
 // `session.regionBars` when `arranger` is null) and work out the fill leading out of it, how the
 // fill before it lands, and the glide towards the next part. Call it once `ctx` is complete.

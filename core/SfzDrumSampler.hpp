@@ -98,8 +98,9 @@ public:
     void unloadSfzKit();
 
     // GrooveMind's own kits, by StockKit: where their SFZ files are, empty where one is not
-    // installed. One of them plays whenever no other SFZ kit is loaded. Non-RT.
-    void setStockKits(std::vector<std::filesystem::path> sfzPaths);
+    // installed. One of them plays whenever no other SFZ kit is loaded. They load without anybody
+    // choosing the file, so they may only include others from `packDir`. Non-RT.
+    void setStockKits(std::vector<std::filesystem::path> sfzPaths, const std::filesystem::path& packDir);
     // RT-safe: which one. The loader thread gets it; the kit before it plays on until it is there.
     void selectStockKit(int kit) noexcept                { wantedStock_.store(kit, std::memory_order_relaxed); }
     // Whether the kit that was asked for plays, or cannot. Waits for it that long. Non-RT.
@@ -160,8 +161,10 @@ public:
     KitKeymap   getPersistedKeymapOverride() const;
 
     // Exposed static helper for unit testing SFZ multi-out preprocessing.
+    // With `packDir`, an #include that leads out of that folder is refused.
     static SfzPreprocessResult preprocessDrumSfz(const std::filesystem::path& sfzPath,
-                                                 KitKeymap keymapOverride = KitKeymap::Count);
+                                                 KitKeymap keymapOverride = KitKeymap::Count,
+                                                 const std::filesystem::path& packDir = {});
 
 private:
     struct PieceHitHistory
@@ -238,7 +241,8 @@ private:
                              uint64_t expectedGen,
                              bool enforceGen,
                              std::string* errorOut,
-                             int stockKit = -1);
+                             int stockKit = -1,
+                             const std::filesystem::path& packDir = {});
     bool stockChangeDueLocked() const noexcept;
     void changeStockKit(std::unique_lock<std::mutex>& lock);
     void workerLoop();
@@ -335,6 +339,8 @@ private:
     // The new kit in, the old one out: hand it to retireKit() once the lock is free.
     LoadedKit* swapKitLocked(LoadedKit* fresh) noexcept;
     void       retireKit(LoadedKit* kit) noexcept;
+    // Audio thread: the departing kit, kept alive until fadingKit_ is cleared again.
+    LoadedKit* holdDepartingKit() noexcept;
     void       renderDepartingKit(const LoadedKit* justRendered,
                                   float* const busL[kNumMixerBuses],
                                   float* const busR[kNumMixerBuses],
@@ -372,6 +378,7 @@ private:
     bool                    hasPendingLoad_          = false;
     bool                    workerStop_              = false;
     std::vector<std::filesystem::path> stockPaths_;       // empty until any stock kit is installed
+    std::filesystem::path              stockPack_;        // the folder of their pack
     int                     settledStock_            = -1; // the stock kit in use, or that failed to load
     bool                    loadingStock_            = false;
     std::atomic<int>        wantedStock_{ -1 };           // the audio thread's wish, if it has one yet

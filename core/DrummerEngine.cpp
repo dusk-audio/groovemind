@@ -103,7 +103,7 @@ bool DrummerEngine::loadFeelStats(const std::filesystem::path& timingStatsPath)
 int DrummerEngine::scanExpansions(const std::filesystem::path& expansionsDir)
 {
     const int found = expansions_.scanDirectory(expansionsDir, styles_, drummers_);
-    sampler_.setStockKits(expansions_.stockKits());
+    sampler_.setStockKits(expansions_.stockKits(), expansions_.stockKitPack());
     return found;
 }
 
@@ -657,8 +657,7 @@ CompositionContext DrummerEngine::buildContextForBar(int barIndex,
                                                      ArrangerBarDecision& outArrDec) const noexcept
 {
     CompositionContext ctx = buildBaseContext(bpm);
-    ctx.barIndex     = std::max(0, barIndex);
-    ctx.barInSection = ctx.barIndex;
+    ctx.barIndex = std::max(0, barIndex);
     const int fillMode = static_cast<int>(getParameter(PARAM_FILL_MODE) + 0.5f);
 
     const CompositionContext globals = ctx;
@@ -677,15 +676,7 @@ CompositionContext DrummerEngine::buildContextForBar(int barIndex,
         outArrDec.sectionIndex  = ctx.sectionIndex;
         outArrDec.barInPart     = ctx.barIndex % phraseBars;
         outArrDec.partTotalBars = phraseBars;
-
-        if (!ctx.session.enabled)
-        {
-            // Free-play Auto Fill every 4th bar (bar 3, 7, 11, ...) when Fill Mode == Auto.
-            if (fillMode == 0 && (ctx.barIndex % 4) == 3)
-                ctx.fillActive = true;
-            if ((ctx.barIndex % 4) == 0 && ctx.barIndex > 0)
-                ctx.crashOnDownbeat = true;
-        }
+        applyFreePlay(ctx);
     }
 
     // Manual fill override takes highest priority unless Fill Mode == Off.
@@ -1735,7 +1726,10 @@ std::string DrummerEngine::serializeWorkstationStateJson() const
                 << ",\"fl\":" << (ev.flam ? "true" : "false")
                 << ",\"ln\":" << ev.lengthBeats
                 << ",\"m\":"  << (ev.muted ? "true" : "false")
-                << (ev.overdub ? ",\"od\":true}" : "}");
+                << (ev.overdub  ? ",\"od\":true" : "")
+                << (ev.anchor   ? ",\"an\":true" : "") // what the hands and feet may do with it when it is
+                << (ev.keepHand ? ",\"kh\":true" : "") // played again
+                << (ev.asPlayed ? ",\"ap\":true" : "") << '}';
         }
         oss << "]}";
     }
@@ -2015,7 +2009,10 @@ bool DrummerEngine::applyWorkstationStateJson(const std::string& jsonText)
                     || !readStrictBool(ej, "fl", ev.flam)
                     || !readStrictBool(ej, "m", ev.muted)
                     || (ej.has("ln") && !readStrictFloat(ej, "ln", 0.0f, 16.0f, ev.lengthBeats))
-                    || (ej.has("od") && !readStrictBool(ej, "od", ev.overdub)))
+                    || (ej.has("od") && !readStrictBool(ej, "od", ev.overdub))
+                    || (ej.has("an") && !readStrictBool(ej, "an", ev.anchor))
+                    || (ej.has("kh") && !readStrictBool(ej, "kh", ev.keepHand))
+                    || (ej.has("ap") && !readStrictBool(ej, "ap", ev.asPlayed)))
                     return false;
                 ev.piece     = static_cast<DrumPiece>(p);
                 ev.limb      = static_cast<Limb>(l);

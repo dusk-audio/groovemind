@@ -1179,8 +1179,11 @@ void testStockKits()
     const auto own = writeKit(tmpDir / "own.sfz", 500.0f);
     std::filesystem::create_directories(tmpDir / "elsewhere", ec);
     writeKit(tmpDir / "elsewhere" / "Dusty_Breaks.sfz", 450.0f);
+    std::ofstream(kits / "Warehouse.sfz") << "#include \"../../elsewhere/regions.sfz\"\n";
+    std::ofstream(tmpDir / "elsewhere" / "regions.sfz") << "<region> key=36 sample=Studio_Maple.wav\n<region> key=38 sample=Studio_Maple.wav\n";
+    std::ofstream(kits / "Jazz_Club.sfz") << "#include \"Studio_Maple.sfz\"\n";
     std::ofstream(tmpDir / "Drums.gmpak" / "manifest.json")
-        << "{\"id\":\"" << kStockKitPackId << "\",\"name\":\"Drums\",\"kits\":[\"../elsewhere/Dusty_Breaks.sfz\",\"Kits/Studio_Maple.sfz\","
+        << "{\"id\":\"" << kStockKitPackId << "\",\"name\":\"Drums\",\"kits\":[\"Kits/Warehouse.sfz\",\"Kits/Jazz_Club.sfz\",\"../elsewhere/Dusty_Breaks.sfz\",\"Kits/Studio_Maple.sfz\","
         << "{\"name\":\"Open Road\",\"sfz\":\"Kits/Open_Road.sfz\"},\"Kits/Soft_Brushes.sfz\",\"Kits/Somebody_Elses.sfz\"]}";
 
     constexpr int kFrames = 512;
@@ -1201,7 +1204,7 @@ void testStockKits()
     const auto playing = [&] { return sampler.getTelemetry().stockKit; };
 
     // 2. The pack is recognised, and its kits are not mixed up with the user's.
-    check(engine->scanExpansions(tmpDir) == 1 && engine->expansions().loadedPaks().front().kitsAdded == 3, "The pack of kits is found");
+    check(engine->scanExpansions(tmpDir) == 1 && engine->expansions().loadedPaks().front().kitsAdded == 5, "The pack of kits is found");
     check(engine->expansions().stockKits()[KIT_DUSTY].empty(), "A kit that is not in the pack is none of GrooveMind's own");
     check(std::none_of(engine->expansions().kits().begin(), engine->expansions().kits().end(),
                        [](const DiscoveredSfzKit& k) { return k.sfzPath.filename() == "Open_Road.sfz"; }), "Its kits are not listed twice");
@@ -1262,6 +1265,15 @@ void testStockKits()
     check(engine->settleKit(10s) && !sampler.getTelemetry().sfzLoaded && sampler.getTelemetry().lastError.empty(), "The built-in kit stands in for a missing one");
     set(kit(KIT_STUDIO));
     check(engine->settleKit(10s) && playing() == KIT_STUDIO, "Others still load after that");
+
+    set(kit(KIT_JAZZ));
+    check(engine->settleKit(10s) && playing() == KIT_JAZZ, "A kit may be made of several files of its pack");
+    set(kit(KIT_WAREHOUSE));
+    check(engine->settleKit(10s) && !sampler.getTelemetry().sfzLoaded && !sampler.getTelemetry().lastError.empty(), "But of no others");
+    check(sampler.loadSfzFileSync(kits / "Warehouse.sfz"), "Whoever chooses such a file gets it");
+    sampler.unloadSfzKit();
+    set(kit(KIT_STUDIO));
+    check(engine->settleKit(10s) && playing() == KIT_STUDIO, "And the drummer's kits go on after that");
 
     // 6. The user's own SFZ kit goes before all of them, and only while there is one.
     sampler.loadSfzFileAsync(own);

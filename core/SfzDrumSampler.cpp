@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see LICENSE).
 
 #include "SfzDrumSampler.hpp"
+#include "PackPath.hpp"
 
 #if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
 #include <sfizz.h>
@@ -129,6 +130,7 @@ struct SfzExpandBudget
     bool   limitExceeded = false;
     std::string error;
     std::vector<std::filesystem::path> activeStack;
+    std::filesystem::path packDir; // nothing from outside this folder, if there is one
 };
 
 // Recursively expand #include directives and collect #define macros (off-thread)
@@ -289,6 +291,12 @@ void expandSfzFileRecursive(const std::filesystem::path& filePath,
                 std::error_code incEc;
                 if (!std::filesystem::is_regular_file(incPath, incEc))
                     incPath = filePath.parent_path() / std::filesystem::u8path(incRel);
+                if (!budget.packDir.empty() && std::filesystem::exists(incPath, incEc) && !liesIn(budget.packDir, incPath))
+                {
+                    budget.limitExceeded = true;
+                    budget.error = "SFZ #include leads out of its pack: " + incPath.filename().u8string();
+                    return;
+                }
                 expandSfzFileRecursive(incPath, rootDir, depth + 1, out, defines,
                                        sawOutputOpcode, sawSmDrumsMarker, budget);
                 continue;
@@ -367,7 +375,8 @@ std::string stripLineComments(const std::string& block)
 } // namespace
 
 SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::path& sfzPath,
-                                                      KitKeymap keymapOverride)
+                                                      KitKeymap keymapOverride,
+                                                      const std::filesystem::path& packDir)
 {
     SfzPreprocessResult res{};
     std::ostringstream expanded;
@@ -375,6 +384,7 @@ SfzPreprocessResult SfzDrumSampler::preprocessDrumSfz(const std::filesystem::pat
     bool sawOutput = false;
     bool sawSmDrums = false;
     SfzExpandBudget budget{};
+    budget.packDir = packDir;
 
     const auto rootDir = sfzPath.parent_path();
     expandSfzFileRecursive(sfzPath, rootDir, 0, expanded, defines, sawOutput, sawSmDrums, budget);
@@ -859,7 +869,8 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
                                          uint64_t expectedGen,
                                          bool enforceGen,
                                          std::string* errorOut,
-                                         int stockKitIndex)
+                                         int stockKitIndex,
+                                         const std::filesystem::path& packDir)
 {
     const auto fail = [&](const std::string& err) -> bool
     {
@@ -881,7 +892,7 @@ bool SfzDrumSampler::loadSfzFileInternal(const std::filesystem::path& sfzPath,
         return fail("SFZ file not found: " + sfzPath.u8string());
 
     const std::string pathUtf8 = sfzPath.u8string();
-    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride);
+    const auto prep = preprocessDrumSfz(sfzPath, keymapOverride, packDir);
     if (prep.limitExceeded)
         return fail(!prep.errorMessage.empty() ? prep.errorMessage : "SFZ preprocessing limit exceeded");
 
@@ -1037,24 +1048,28 @@ void SfzDrumSampler::retireKit(LoadedKit* kit) noexcept
     delete kit;
 }
 
+SfzDrumSampler::LoadedKit* SfzDrumSampler::holdDepartingKit() noexcept
+{
+    // As in beginKitRender(). The kit stays in its place meanwhile, or another one could take it.
+    LoadedKit* const kit = departingKit_.load();
+    if (kit != nullptr)
+    {
+        fadingKit_.store(kit);
+        if (departingKit_.load() == kit)
+            return kit;
+        fadingKit_.store(nullptr);
+    }
+    return nullptr;
+}
+
 void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
                                         float* const busL[kNumMixerBuses],
                                         float* const busR[kNumMixerBuses],
                                         int numFrames) noexcept
 {
-    const bool silence = pendingDepartSilence_.exchange(false, std::memory_order_acq_rel);
-    LoadedKit* const kit = departingKit_.load();
+    LoadedKit* const kit = holdDepartingKit();
     if (kit == nullptr)
         return;
-    // As in beginKitRender(). The kit stays in its place meanwhile, or another one could take it.
-    fadingKit_.store(kit);
-    if (departingKit_.load() != kit)
-    {
-        fadingKit_.store(nullptr);
-        return;
-    }
-    if (silence)
-        kit->faded.store(true);
     const auto frames = static_cast<size_t>(numFrames);
     // It may still have been the active one when this block began.
     if (kit != justRendered && !kit->faded.load() && departingBuf_.size() >= frames * kNumMixerBuses * 2)
@@ -1126,10 +1141,11 @@ void SfzDrumSampler::changeStockKit(std::unique_lock<std::mutex>& lock)
 {
     const int      kit = wantedStock_.load(std::memory_order_relaxed);
     const auto     path = stockPaths_[static_cast<size_t>(kit)];
+    const auto     pack = stockPack_;
     const uint64_t gen  = loadGeneration_.load(std::memory_order_acquire);
     loadingStock_ = true;
     lock.unlock();
-    const bool loaded = !path.empty() && loadSfzFileInternal(path, KitKeymap::Count, gen, true, nullptr, kit);
+    const bool loaded = !path.empty() && loadSfzFileInternal(path, KitKeymap::Count, gen, true, nullptr, kit, pack);
     lock.lock();
     loadingStock_ = false;
     if (static_cast<size_t>(kit) >= stockPaths_.size() || stockPaths_[static_cast<size_t>(kit)] != path)
@@ -1151,13 +1167,14 @@ void SfzDrumSampler::changeStockKit(std::unique_lock<std::mutex>& lock)
     settledCv_.notify_all();
 }
 
-void SfzDrumSampler::setStockKits(std::vector<std::filesystem::path> sfzPaths)
+void SfzDrumSampler::setStockKits(std::vector<std::filesystem::path> sfzPaths, const std::filesystem::path& packDir)
 {
     if (std::all_of(sfzPaths.begin(), sfzPaths.end(), [](const auto& p) { return p.empty(); }))
         sfzPaths.clear();
     std::lock_guard<std::mutex> lock(kitStateMutex_);
-    if (sfzPaths == stockPaths_)
+    if (sfzPaths == stockPaths_ && packDir == stockPack_)
         return;
+    stockPack_    = packDir;
     stockPaths_   = std::move(sfzPaths);
     settledStock_ = -1;
     if (!stockPaths_.empty() && !loaderThread_.joinable())
@@ -1935,6 +1952,14 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
         kitPatience_ -= static_cast<double>(clockNs() - from) * 1.0e-9;
     }
     kitPatience_ = std::min(kMaxKitPatience, kitPatience_ + kPatiencePerSecond * numFrames / sampleRate_.load(std::memory_order_relaxed));
+    // After a reset(), a kit that is on its way out by now has nothing more to say. One that is replaced
+    // during this block has: it plays what came after the reset.
+    if (pendingDepartSilence_.exchange(false, std::memory_order_acq_rel))
+    {
+        if (LoadedKit* const departing = holdDepartingKit())
+            departing->faded.store(true);
+        fadingKit_.store(nullptr);
+    }
     LoadedKit* const kit = beginKitRender();
     if (kit != nullptr)
     {

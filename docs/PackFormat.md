@@ -15,7 +15,8 @@ A pool is a file in the pack's `fills/` folder:
 `beats` (up to 4) is the length. A fill ends on a bar line or on beat 3, so it starts that much earlier.
 `bpm` is the tempo it was played at, `notes` a flat list of beat (from the start of the fill), General
 MIDI note and velocity. Entries that make no sense are left out, and so are fills of more than 256 notes
-and whatever a style would get beyond 2048 fills.
+and whatever a style would get beyond 2048 fills. The file has to lie in the pack: a link that leads out of it
+is not followed.
 
 There are two ways to say who plays a pool, and neither changes how a style plays otherwise:
 

@@ -58,12 +58,15 @@ public:
     const std::vector<DiscoveredSfzKit>& kits() const noexcept       { return kits_; }
     // GrooveMind's own kits, by StockKit: empty paths, or none at all, where they are not installed.
     const std::vector<std::filesystem::path>& stockKits() const noexcept { return stockKits_; }
+    // The folder of the pack they are from.
+    const std::filesystem::path& stockKitPack() const noexcept { return stockKitPack_; }
 
 private:
     std::vector<MiniPakInfo>      paks_;
     std::vector<DiscoveredSfzKit> pakKits_;
     std::vector<DiscoveredSfzKit> kits_;
     std::vector<std::filesystem::path> stockKits_;
+    std::filesystem::path              stockKitPack_;
 };
 
 } // namespace groovemind

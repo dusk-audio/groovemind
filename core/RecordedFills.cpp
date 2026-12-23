@@ -3,6 +3,7 @@
 
 #include "RecordedFills.hpp"
 #include "MiniJson.hpp"
+#include "PackPath.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -195,7 +196,8 @@ std::filesystem::path fillPoolPath(const std::filesystem::path& packDir, const s
 {
     if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name.front() == '.')
         return {};
-    return packDir / "fills" / std::filesystem::u8path(name);
+    const auto file = packDir / "fills" / std::filesystem::u8path(name);
+    return liesIn(packDir, file) ? file : std::filesystem::path{}; // a link may lead out of it
 }
 
 } // namespace groovemind

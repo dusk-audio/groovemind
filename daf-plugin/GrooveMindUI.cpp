@@ -218,7 +218,8 @@ public:
         w_.panel.setPalette(pal);
     }
 
-    ~GrooveMindUI() override = default;
+    // No more frames to let go of a trigger in: it would stay pressed, and the next press be none.
+    ~GrooveMindUI() override { releaseTriggers(true); }
 
 protected:
     void parameterChanged(uint32_t index, float value) override
@@ -585,9 +586,9 @@ private:
         endEdit(trigger);
     }
 
-    void releaseTriggers()
+    void releaseTriggers(bool atOnce = false)
     {
-        if (ImGui::GetTime() - pressedAt_ < 0.1)
+        if (!atOnce && ImGui::GetTime() - pressedAt_ < 0.1)
             return;
         for (const uint32_t trigger : { PARAM_FILL_TRIGGER, PARAM_REGENERATE })
             if (values_[trigger] >= 0.5f)

@@ -257,6 +257,8 @@ public:
             ctx.barIndex = firstBar + b;
             if (arranger != nullptr)
                 applyArrangerDecision(ctx, arranger->evaluateBar(ctx.barIndex));
+            else
+                applyFreePlay(ctx);
             resolveSessionBar(ctx, baseCtx, arranger, styles, drummers);
 
             ComposedBar bar;

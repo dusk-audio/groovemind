@@ -131,7 +131,8 @@ bool StyleLibrary::addFills(const std::string& styleId, const RecordedFillPool& 
     return true;
 }
 
-bool StyleLibrary::loadExpansionJson(const std::filesystem::path& filePath, std::string* errorOut)
+bool StyleLibrary::loadExpansionJson(const std::filesystem::path& filePath, std::string* errorOut,
+                                     const std::filesystem::path& packDir)
 {
     JsonValue root;
     if (!MiniJsonParser::parseFile(filePath, root) || !root.isObject())
@@ -199,7 +200,8 @@ bool StyleLibrary::loadExpansionJson(const std::filesystem::path& filePath, std:
 
         // A pool that is missing or broken costs the style its recorded fills, nothing else.
         auto pool = std::make_shared<RecordedFillPool>();
-        if (pool->load(fillPoolPath(filePath.parent_path().parent_path(), session["recorded_fills"].asString())))
+        if (pool->load(fillPoolPath(packDir.empty() ? filePath.parent_path().parent_path() : packDir,
+                                    session["recorded_fills"].asString())))
             m.recordedFills = std::move(pool);
     }
 
