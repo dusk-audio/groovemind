@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Dusk Audio — GNU GPL v3.0 or later (see LICENSE).
 //
 // GrooveMindCoreTest.cpp — Comprehensive unit, SFZ, 8-bus mixer, playability,
-// MIDI export, expansion, and RT zero-allocation tests for GrooveMind v0.2.0.
+// MIDI export, expansion, and RT zero-allocation tests for GrooveMind v0.3.0.
 
 #include "DrummerEngine.hpp"
 #include "DuskDenormals.hpp"
@@ -101,7 +101,7 @@ void check(bool cond, const char* msg)
 }
 
 // Helper: write a minimal valid 16-bit mono PCM WAV sine burst for SFZ testing.
-bool writeTestWav(const std::filesystem::path& path, float freqHz, float durationSec = 0.12f, int sr = 48000)
+bool writeTestWav(const std::filesystem::path& path, float freqHz, float durationSec = 0.12f, int sr = 48000, float decay = 22.0f)
 {
     const int numSamples = std::max(64, static_cast<int>(durationSec * static_cast<float>(sr)));
     const uint32_t dataBytes = static_cast<uint32_t>(numSamples * 2);
@@ -127,7 +127,7 @@ bool writeTestWav(const std::filesystem::path& path, float freqHz, float duratio
     for (int i = 0; i < numSamples; ++i)
     {
         const float t = static_cast<float>(i) / static_cast<float>(sr);
-        const float env = std::exp(-t * 22.0f);
+        const float env = std::exp(-t * decay);
         const float s = std::sin(6.2831853f * freqHz * t) * env * 0.85f;
         const int16_t pcm = static_cast<int16_t>(std::clamp(s * 32767.0f, -32767.0f, 32767.0f));
         ofs.write(reinterpret_cast<const char*>(&pcm), 2);
@@ -142,8 +142,8 @@ void testProceduralStylesAndDrummers()
     FeelEngine feel;
     GrooveComposer composer;
 
-    check(styles.count() == 12, "12 built-in procedural style models exist");
-    check(drummers.count() == 6, "6 built-in procedural drummer models exist");
+    check(styles.count() == kNumStyles, "Every style name has a built-in style model");
+    check(drummers.count() == kNumDrummers, "Every drummer name has a built-in drummer model");
 
     int distinctAcrossBars = 0;
     for (int s = 0; s < styles.count(); ++s)
@@ -777,6 +777,506 @@ void testEndToEndRealTimeZeroAllocation()
           "Engine renders simultaneous 8-bus drum audio across Main, Kick, and Snare outputs");
 }
 
+void testSessionDrummerZeroAllocation()
+{
+    DrummerEngine engine;
+    const int ballad = engine.styles().findById("brush_ballad"), train = engine.styles().findById("brush_train");
+    check(ballad >= 0 && train >= 0, "There are styles for brushes");
+    engine.prepare(48000.0, 512);
+    engine.setParameter(PARAM_FILL_AMOUNT, 1.0f);
+    engine.setParameter(PARAM_FILL_COMPLEXITY, 1.0f);
+    engine.setParameter(PARAM_COMPLEXITY, 1.0f);
+
+    std::array<std::array<float, 512>, kNumMixerBuses> oL{}, oR{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = oL[b].data();
+        pR[b] = oR[b].data();
+    }
+    MidiEventBuffer midiOut;
+    int noteOns = 0;
+
+    gUnexpectedAllocCount.store(0, std::memory_order_relaxed);
+    gForbidAlloc.store(true, std::memory_order_release);
+    for (int blk = 0; blk < 900; ++blk)
+    {
+        // What a player or an automation lane may do while the drummer plays.
+        switch (blk)
+        {
+            case 100: engine.setParameter(PARAM_PERCUSSION, 3.0f); engine.setParameter(PARAM_SWING, 0.6f); break;
+            case 200: engine.setParameter(PARAM_REGENERATE, 1.0f); engine.setParameter(PARAM_TIMEKEEPER, 2.0f); break;
+            case 300: engine.setParameter(PARAM_TEMPO_FEEL, 2.0f); engine.setParameter(PARAM_KICK_SNARE_PATTERN, 4.0f); break;
+            case 400: engine.setManualBars(2); engine.setManualStep(false, 3, true); engine.setManualStep(true, 20, true); break;
+            case 401: engine.setParameter(PARAM_MANUAL_PATTERN, 1.0f); break;
+            case 500: engine.setParameter(PARAM_ARRANGER_ENABLED, 1.0f); engine.triggerManualFill(); break;
+            case 600: engine.setParameter(PARAM_LIVELOOP_ENABLED, 1.0f); break;
+            case 650: engine.setParameter(PARAM_LIVELOOP_ENABLED, 0.0f); engine.setParameter(PARAM_ARRANGER_ENABLED, 0.0f); break;
+            case 660: engine.setParameter(PARAM_BRUSHES, 2.0f); engine.setParameter(PARAM_SWIRL, 0.8f); break;
+            case 700: engine.setParameter(PARAM_STYLE, static_cast<float>(ballad)); break;
+            case 750: engine.handleIncomingMidiNote(pieceToMidiNote(DrumPiece::BrushSwirl), 90, 100); break;
+            case 780: engine.handleIncomingMidiNote(pieceToMidiNote(DrumPiece::BrushSwirl), 0, 200); break;
+            case 800: engine.setParameter(PARAM_STYLE, static_cast<float>(train)); break;
+            default: break;
+        }
+        engine.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, true, 180.0, blk * 512 * 180.0 / (60.0 * 48000.0));
+        for (int i = 0; i < midiOut.size(); ++i)
+            noteOns += (midiOut[i].data[0] & 0xF0u) == 0x90u && midiOut[i].data[2] > 0 ? 1 : 0;
+    }
+    gForbidAlloc.store(false, std::memory_order_release);
+
+    check(gUnexpectedAllocCount.load(std::memory_order_relaxed) == 0, "Session player allocates nothing on the audio thread");
+    check(noteOns > 100, "Session player keeps playing through live changes"); // seven bars
+}
+
+// ---------------------------------------------------------------------------
+// Brushes
+// ---------------------------------------------------------------------------
+void testBrushKit()
+{
+    constexpr double kRate   = 48000.0;
+    constexpr int    kFrames = 480;
+    std::array<std::array<float, kFrames>, kNumMixerBuses> l{}, r{};
+    std::array<float, kFrames> swirlL{}, swirlR{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = l[b].data();
+        pR[b] = r[b].data();
+    }
+    BrushKit kit;
+    kit.prepare(kRate);
+    auto render = [&]() {
+        for (size_t b = 0; b < kNumMixerBuses; ++b)
+        {
+            l[b].fill(0.0f);
+            r[b].fill(0.0f);
+        }
+        swirlL.fill(0.0f);
+        swirlR.fill(0.0f);
+        kit.render(pL, pR, swirlL.data(), swirlR.data(), kFrames);
+    };
+    auto energy = [](const auto& x) {
+        double sum = 0.0;
+        for (const float v : x)
+            sum += static_cast<double>(v) * static_cast<double>(v);
+        return sum;
+    };
+
+    // 1. The hand goes round with the beat, at any tempo and while the tempo changes. Every circle
+    //    takes it from one side to the other and back: over many of them that adds up only where
+    //    the clock of the circles is the song's.
+    const SwirlSpan always{ -1.0, 1.0e6, 0.8f };
+    auto sway = [&](double bpm, double glide, double turnBeats) {
+        double beat = 0.0, along = 0.0, across = 0.0, total = 0.0;
+        for (int block = 0; block < 6000; ++block) // a minute
+        {
+            const double step = (bpm + glide * beat) / (60.0 * kRate);
+            kit.setSwirl(&always, 1, beat, step, 0.0f);
+            render();
+            for (size_t n = 0; n < kFrames; ++n)
+            {
+                const double phase = (beat + static_cast<double>(n) * step) / turnBeats * 2.0 * 3.14159265358979;
+                const double a = swirlL[n], b = swirlR[n];
+                along  += (b * b - a * a) * std::cos(phase);
+                across += (b * b - a * a) * std::sin(phase);
+                total  += a * a + b * b;
+            }
+            beat += kFrames * step;
+        }
+        return std::pair{ along / total, across / total };
+    };
+    for (const double bpm : { 60.0, 84.0, 100.0, 133.0, 160.0, 180.0, 220.0 })
+    {
+        kit.reset();
+        const double turn = bpm < 200.0 ? 2.0 : 4.0;
+        check(swirlTurnBeats(bpm) == turn, "A circle takes two beats, only at racing tempos four");
+        const auto [along, across] = sway(bpm, 0.0, turn);
+        check(along > 0.05 && std::abs(across) < 0.02, ("The swirl turns with the beat at " + std::to_string(static_cast<int>(bpm)) + " BPM").c_str());
+    }
+    {
+        kit.reset();
+        const auto [along, across] = sway(100.0, 0.4, 2.0);
+        check(along > 0.05 && std::abs(across) < 0.02, "The swirl stays with the beat while the tempo rises");
+        const auto [other, side] = sway(100.0, 0.0, 3.0);
+        check(std::abs(other) < 0.02 && std::abs(side) < 0.02, "It does not turn at any other rate");
+    }
+
+    // 2. It keeps its level, starts and ends where it is told to and is silent otherwise.
+    {
+        kit.reset();
+        const double step = 100.0 / (60.0 * kRate);
+        const SwirlSpan bar{ 4.0, 8.0, 0.8f };
+        double softest = 1e9, loudest = 0.0, before = 0.0, after = 0.0;
+        for (int block = 0; block < 800; ++block) // 13.3 beats
+        {
+            const double beat = block * kFrames * step;
+            kit.setSwirl(&bar, 1, beat, step, 0.0f);
+            double sum = 0.0;
+            render();
+            sum = energy(swirlL) + energy(swirlR);
+            if (beat + kFrames * step <= 4.0)
+                before += sum;
+            else if (beat > 4.3 && beat < 7.9)
+            {
+                softest = std::min(softest, sum);
+                loudest = std::max(loudest, sum);
+            }
+            else if (beat > 8.8)
+                after += sum;
+        }
+        check(before == 0.0 && after < 1e-6 * loudest && !kit.isSounding(), "A swirl sounds only while it is asked for");
+        check(softest > 0.12 * loudest, "The level of a swirl hardly moves");
+    }
+
+    // 3. Every drum plays on its own bus, on time, and louder when it is hit harder.
+    for (int p = 0; p < kNumDrumPieces; ++p)
+    {
+        const auto piece = static_cast<DrumPiece>(p);
+        if (!BrushKit::plays(piece))
+            continue;
+        const std::string name = getPieceInfo(piece).name;
+        double last = 0.0;
+        for (const float velocity : { 0.1f, 0.3f, 0.5f, 0.8f, 1.0f })
+        {
+            kit.reset();
+            kit.setSwirl(nullptr, 0, 0.0, 0.0, 0.0f);
+            kit.strike(piece, velocity, false, 0, 0.0f, 0.0f, 100);
+            render();
+            const auto own = static_cast<size_t>(pieceToMixerBus(piece));
+            check(std::all_of(l[own].begin(), l[own].begin() + 100, [](float v) { return v == 0.0f; }), (name + " waits for its moment").c_str());
+            for (size_t b = 0; b < kNumMixerBuses; ++b)
+                check(b == own || energy(l[b]) + energy(r[b]) == 0.0, (name + " stays on its own bus").c_str());
+            double sum = 0.0;
+            for (int block = 0; block < 20; ++block)
+            {
+                sum += energy(l[own]) + energy(r[own]);
+                render();
+            }
+            check(sum > 1.2 * last, (name + " gets louder with velocity").c_str());
+            last = sum;
+        }
+    }
+    for (const auto piece : { DrumPiece::Kick, DrumPiece::Snare, DrumPiece::HiHatPedal, DrumPiece::Ride, DrumPiece::Crash1, DrumPiece::TomFloor })
+        check(BrushKit::plays(piece), "The brush kit has the drums a brush player uses");
+
+    // 4. The foot shuts a hat that still rings, and every sound comes to an end.
+    {
+        auto ringing = [&](bool shut) {
+            kit.reset();
+            kit.strike(DrumPiece::HiHatOpen, 0.8f, false, 0, 0.0f, 0.0f, 0);
+            for (int block = 0; block < 20; ++block)
+                render();
+            if (shut)
+                kit.strike(DrumPiece::HiHatPedal, 0.02f, false, 0, 0.0f, 0.0f, 0);
+            for (int block = 0; block < 10; ++block)
+                render();
+            return energy(l[BUS_HIHAT]);
+        };
+        check(ringing(true) < 0.05 * ringing(false), "The foot shuts an open hat");
+        for (int i = 0; i < 100; ++i) // more than there are voices
+            kit.strike(DrumPiece::Snare, 0.5f, (i & 1) != 0, i, 0.0f, 0.0f, i);
+        kit.sweep(0.8f, 0.4f, 0.0f, 0);
+        for (int block = 0; block < 300; ++block)
+            render();
+        check(kit.activeVoices() == 0 && !kit.isSounding(), "Every stroke comes to an end");
+    }
+}
+
+// Sweeps and swirls are the plug-in's own in every kit; everything else is the kit's.
+void testBrushesInSfzKits()
+{
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_brush_kits";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir / "Country Brushes", ec);
+    std::filesystem::create_directories(tmpDir / "Sticks", ec);
+    auto writeKit = [&](const std::filesystem::path& file, const std::string& text) {
+        for (const char* sample : { "kick 1.wav", "tap 1.wav", "hat 1.wav", "tom 1.wav" })
+            check(writeTestWav(tmpDir / file.parent_path() / sample, 220.0f, 0.10f), "Write brush kit sample");
+        std::ofstream ofs(tmpDir / file);
+        ofs << text;
+        return tmpDir / file;
+    };
+    const std::string snareAt = "<global> loop_mode=one_shot\n<region> lokey=36 hikey=36 sample=kick 1.wav\n<region> lokey=38 hikey=38 volume=";
+    const std::string others  = " sample=tap 1.wav\n<region> lokey=42 hikey=42 sample=hat 1.wav\n<region> lokey=41 hikey=41 sample=tom 1.wav\n";
+    const auto brushes = writeKit(std::filesystem::path("Country Brushes") / "kit.sfz", snareAt + "0" + others);
+    const auto quiet   = writeKit(std::filesystem::path("Sticks") / "quiet.sfz", snareAt + "-10" + others);
+    const auto loud    = writeKit(std::filesystem::path("Sticks") / "loud.sfz", snareAt + "0" + others);
+    const auto unheard = writeKit(std::filesystem::path("Sticks") / "unheard.sfz", "<region> key=36 sample=gone.wav\n<region> key=38 sample=gone too.wav\n");
+
+    constexpr int kFrames = 512;
+    std::array<std::array<float, kFrames>, kNumMixerBuses> l{}, r{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = l[b].data();
+        pR[b] = r[b].data();
+    }
+    auto energy = [&](SfzDrumSampler& sampler, int blocks) {
+        double sum = 0.0;
+        for (int block = 0; block < blocks; ++block)
+        {
+            sampler.renderBlock(pL, pR, kFrames);
+            for (size_t b = 0; b < BUS_ROOM; ++b)
+                for (size_t n = 0; n < kFrames; ++n)
+                    sum += static_cast<double>(l[b][n]) * static_cast<double>(l[b][n]);
+        }
+        return sum;
+    };
+
+    // 1. Drums a kit does not have are played on the ones that come closest.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        check(sampler.loadSfzFileSync(brushes, KitKeymap::GM), "A kit with spaces in its sample names loads");
+        for (const auto piece : { DrumPiece::Kick, DrumPiece::Snare, DrumPiece::SnareRimshot, DrumPiece::HiHatClosed, DrumPiece::HiHatPedal,
+                                  DrumPiece::HiHatOpen, DrumPiece::Ride, DrumPiece::TomHigh, DrumPiece::TomFloor })
+        {
+            sampler.reset();
+            sampler.triggerHit(piece, 0.8f, Limb::RightHand, 0);
+            check(energy(sampler, 8) > 1e-3, (std::string("A small kit still answers to ") + getPieceInfo(piece).name).c_str());
+        }
+        sampler.reset();
+        sampler.triggerHit(DrumPiece::AuxPerc, 0.8f, Limb::RightHand, 0);
+        check(energy(sampler, 8) < 1e-9, "But nothing stands in for percussion");
+        check(sampler.isBrushKit() && sampler.getTelemetry().brushKit, "A kit from a folder of brushes is a brush kit");
+        check(sampler.loadSfzFileSync(loud, KitKeymap::GM) && !sampler.isBrushKit(), "Any other is not");
+    }
+
+    // 2. However loud a kit was recorded, its snare plays at one level, and swirls sit under that.
+    {
+        auto levelsOf = [&](const std::filesystem::path& file) {
+            SfzDrumSampler sampler;
+            sampler.prepare(48000.0, kFrames);
+            check(sampler.loadSfzFileSync(file, KitKeymap::GM), "Kit loads");
+            sampler.triggerHit(DrumPiece::Snare, 0.66f, Limb::RightHand, 0);
+            const double snare = energy(sampler, 28);
+            sampler.reset();
+            const SwirlSpan span{ -1.0, 100.0, 0.8f };
+            sampler.setSwirl(&span, 1, 0.0, 100.0 / (60.0 * 48000.0));
+            return std::make_pair(snare, energy(sampler, 60));
+        };
+        const auto fromLoud = levelsOf(loud), fromQuiet = levelsOf(quiet);
+        check(std::abs(10.0 * std::log10(fromLoud.first / fromQuiet.first)) < 0.5, "Kits 10 dB apart play equally loud");
+        check(fromLoud.second > 1e-6 && std::abs(10.0 * std::log10(fromLoud.second / fromQuiet.second)) < 0.5, "And so do the swirls in them");
+    }
+
+    // 3. A kit whose samples are all missing says so and leaves the old one in place.
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        check(sampler.loadSfzFileSync(loud, KitKeymap::GM), "Kit loads");
+        std::string error;
+        check(!sampler.loadSfzFileSync(unheard, KitKeymap::GM, &error) && error.find("samples") != std::string::npos
+                  && sampler.getTelemetry().kitPath == loud.u8string(), "A kit without its samples is refused");
+    }
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+}
+
+// Two microphones hear every stroke of GrooveMind's own kits. A soft stroke must not take its own
+// close microphone for an older stroke that has rung long enough, see tools/make_drum_kits.py.
+void testStrokesEnd()
+{
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_strokes";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    check(writeTestWav(tmpDir / "close.wav", 110.0f, 0.40f) && writeTestWav(tmpDir / "room.wav", 110.0f, 0.40f), "Write drum samples");
+    const auto file = tmpDir / "kit.sfz";
+    {
+        std::ofstream ofs(file);
+        ofs << "<master> key=36 loop_mode=one_shot note_polyphony=2 off_mode=time off_time=0.1\n"
+               "<region> output=1 sample=close.wav\n<region> output=6 group=100 sample=room.wav\n";
+    }
+
+    constexpr int kFrames = 512;
+    std::array<std::array<float, kFrames>, kNumMixerBuses> l{}, r{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = l[b].data();
+        pR[b] = r[b].data();
+    }
+    SfzDrumSampler sampler;
+    sampler.prepare(48000.0, kFrames);
+    check(sampler.loadSfzFileSync(file, KitKeymap::GM), "Kit with two microphones loads");
+    for (int round = 0; round < 12; ++round)
+    {
+        for (const float velocity : { 0.9f, 0.8f, 0.5f, 0.4f })
+        {
+            sampler.triggerHit(DrumPiece::Kick, velocity, Limb::RightFoot, 40 + 37 * round);
+            for (int block = 0; block < 6; ++block)
+                sampler.renderBlock(pL, pR, kFrames);
+        }
+    }
+    check(sampler.getTelemetry().activeVoices > 0, "The last strokes still ring");
+    for (int block = 0; block < 60; ++block)
+        sampler.renderBlock(pL, pR, kFrames);
+    check(sampler.getTelemetry().activeVoices == 0, ("Every stroke of a kit comes to an end, "
+              + std::to_string(sampler.getTelemetry().activeVoices) + " voices do not").c_str());
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+}
+
+// GrooveMind's own kits: who plays on which, and that they are there when they are needed.
+void testStockKits()
+{
+    const StyleLibrary   styles;
+    const DrummerLibrary drummers;
+    const auto style   = [&](const char* id) { return std::pair<uint32_t, float>{ PARAM_STYLE, static_cast<float>(styles.findById(id)) }; };
+    const auto drummer = [&](const char* id) { return std::pair<uint32_t, float>{ PARAM_DRUMMER, static_cast<float>(drummers.findById(id)) }; };
+    const auto kit     = [](int k) { return std::pair<uint32_t, float>{ PARAM_KIT, static_cast<float>(k) }; };
+    const std::pair<uint32_t, float> sticks{ PARAM_BRUSHES, 1.0f }, brushes{ PARAM_BRUSHES, 2.0f };
+
+    // 1. The rule. No kit has to be installed for it.
+    {
+        const auto kitFor = [](std::initializer_list<std::pair<uint32_t, float>> settings) {
+            auto engine = std::make_unique<DrummerEngine>();
+            for (const auto& [param, value] : settings)
+                engine->setParameter(param, value);
+            return engine->stockKitInUse();
+        };
+        for (int d = 0; d < drummers.count(); ++d)
+        {
+            const auto& player = drummers.get(d);
+            check(player.kit != KIT_OF_THE_DRUMMER && !stockKit(player.kit).brushes && stockKit(player.brushKit).brushes,
+                  (player.name + " has a kit for sticks and one for brushes").c_str());
+        }
+        check(kitFor({ drummer("sam") }) == KIT_ROAD && kitFor({ drummer("riley") }) == KIT_WAREHOUSE, "Drummers bring their own kits");
+        check(kitFor({ drummer("sam"), brushes }) == KIT_TRAIN_BRUSHES, "And another one when they play with brushes");
+        check(kitFor({ drummer("sam"), style("hiphop") }) == KIT_DUSTY, "Some styles need their own");
+        check(kitFor({ drummer("sam"), style("hiphop"), brushes }) == KIT_TRAIN_BRUSHES, "Unless it is for sticks and brushes are asked for");
+        check(kitFor({ drummer("sam"), style("brush_ballad") }) == KIT_SOFT_BRUSHES, "Brush styles pick the brushes too");
+        check(kitFor({ drummer("sam"), style("brush_ballad"), sticks }) == KIT_ROAD, "Or leave it to the drummer if sticks are asked for");
+        check(kitFor({ drummer("sam"), style("hiphop"), kit(KIT_JAZZ) }) == KIT_JAZZ, "A kit that was chosen goes before all that");
+    }
+
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    using namespace std::chrono_literals;
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_stock_kits";
+    const auto kits   = tmpDir / "Drums.gmpak" / "Kits";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(kits, ec);
+    const auto writeKit = [](const std::filesystem::path& file, float freqHz) {
+        const auto wav = file.stem().u8string() + ".wav";
+        check(writeTestWav(file.parent_path() / wav, freqHz, 2.0f, 48000, 2.0f), "Write kit sample");
+        std::ofstream(file) << "<global> loop_mode=one_shot\n<region> key=36 sample=" << wav << "\n<region> key=38 sample=" << wav << "\n";
+        return file;
+    };
+    writeKit(kits / "Studio_Maple.sfz", 200.0f);
+    writeKit(kits / "Open_Road.sfz", 150.0f);
+    writeKit(kits / "Soft_Brushes.sfz", 300.0f);
+    writeKit(kits / "Somebody_Elses.sfz", 400.0f);
+    const auto own = writeKit(tmpDir / "own.sfz", 500.0f);
+    std::ofstream(tmpDir / "Drums.gmpak" / "manifest.json")
+        << "{\"id\":\"" << kStockKitPackId << "\",\"name\":\"Drums\",\"kits\":[\"Kits/Studio_Maple.sfz\","
+        << "{\"name\":\"Open Road\",\"sfz\":\"Kits/Open_Road.sfz\"},\"Kits/Soft_Brushes.sfz\",\"Kits/Somebody_Elses.sfz\"]}";
+
+    constexpr int kFrames = 512;
+    std::array<std::array<float, kFrames>, kNumMixerBuses> l{}, r{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = l[b].data();
+        pR[b] = r[b].data();
+    }
+    MidiEventBuffer midi;
+    auto  engine  = std::make_unique<DrummerEngine>();
+    auto& sampler = engine->sampler();
+    engine->prepare(48000.0, kFrames);
+    const auto set     = [&](std::pair<uint32_t, float> p) { engine->setParameter(p.first, p.second); };
+    const auto render  = [&] { midi.clear(); engine->processBlock(nullptr, nullptr, pL, pR, kFrames, midi, false, 120.0, 0.0); };
+    const auto playing = [&] { return sampler.getTelemetry().stockKit; };
+
+    // 2. The pack is recognised, and its kits are not mixed up with the user's.
+    check(engine->scanExpansions(tmpDir) == 1 && engine->expansions().loadedPaks().front().kitsAdded == 3, "The pack of kits is found");
+    check(std::none_of(engine->expansions().kits().begin(), engine->expansions().kits().end(),
+                       [](const DiscoveredSfzKit& k) { return k.sfzPath.filename() == "Open_Road.sfz"; }), "Its kits are not listed twice");
+    std::this_thread::sleep_for(60ms);
+    check(playing() == -1 && !sampler.getTelemetry().loadingInProgress, "No kit is loaded before anybody plays");
+    check(engine->settleKit(10s) && playing() == KIT_STUDIO, "The drummer's kit is there once the plug-in is active");
+    check(sampler.getPersistedKitPath().empty() && !sampler.hasOwnKit(), "A project does not name it as an SFZ kit");
+
+    // 3. While playing, the kit follows the drummer, and the old one's last notes fade.
+    {
+        sampler.triggerHit(DrumPiece::Kick, 0.9f, Limb::RightHand, 0);
+        std::vector<float> heard;
+        size_t swapped = 0;
+        for (int block = 0; block < 400 && (swapped == 0 || heard.size() < swapped + 10 * kFrames); ++block)
+        {
+            if (block == 4)
+                set(drummer("sam"));
+            const auto due = std::chrono::steady_clock::now() + std::chrono::microseconds(1000000 * kFrames / 48000);
+            render();
+            if (swapped == 0 && playing() == KIT_ROAD)
+                swapped = heard.size();
+            heard.insert(heard.end(), l[BUS_KICK].begin(), l[BUS_KICK].end());
+            std::this_thread::sleep_until(due);
+        }
+        check(swapped > 0, "Another drummer brings another kit while the host plays");
+        if (swapped > 2 * kFrames)
+        {
+            float before = 0.0f, after = 0.0f, jump = 0.0f, end = 0.0f;
+            for (size_t n = swapped - 2 * kFrames; n < swapped - kFrames; ++n)
+                before = std::max(before, std::abs(heard[n]));
+            for (size_t n = swapped - kFrames; n < heard.size(); ++n)
+                jump = std::max(jump, std::abs(heard[n] - heard[n - 1]));
+            for (size_t n = swapped + kFrames; n < swapped + 2 * kFrames; ++n)
+                after = std::max(after, std::abs(heard[n]));
+            for (size_t n = heard.size() - kFrames; n < heard.size(); ++n)
+                end = std::max(end, std::abs(heard[n]));
+            check(before > 0.01f && after > 0.05f * before && end < 1e-4f, "The last notes of the old kit fade out");
+            check(jump < 0.1f * before, "Without a click");
+        }
+    }
+
+    // 4. In a bounce nothing is late: the block after a change already has the new kit.
+    for (int block = 0; block < 100; ++block)
+        render();
+    set(kit(KIT_SOFT_BRUSHES));
+    render();
+    check(playing() == KIT_SOFT_BRUSHES, "A bounce waits for its kit");
+    check(engine->prefersBrushes(0, 0), "A brush kit that was chosen brings the brushes along");
+    set(kit(KIT_OF_THE_DRUMMER));
+    set(style("brush_ballad"));
+    check(engine->settleKit(10s) && playing() == KIT_SOFT_BRUSHES, "So does a brush style");
+    set(style("rock"));
+    check(!engine->prefersBrushes(styles.findById("rock"), drummers.findById("sam")) && engine->settleKit(10s) && playing() == KIT_ROAD,
+          "And they are gone with it");
+
+    // 5. What is not installed is played by the built-in kit.
+    set(kit(KIT_CLUB));
+    check(engine->settleKit(10s) && !sampler.getTelemetry().sfzLoaded && sampler.getTelemetry().lastError.empty(), "The built-in kit stands in for a missing one");
+    set(kit(KIT_STUDIO));
+    check(engine->settleKit(10s) && playing() == KIT_STUDIO, "Others still load after that");
+
+    // 6. The user's own SFZ kit goes before all of them, and only while there is one.
+    sampler.loadSfzFileAsync(own);
+    check(engine->settleKit(10s) && sampler.hasOwnKit() && playing() == -1 && sampler.getTelemetry().kitPath == own.u8string(), "An SFZ kit replaces the drummer's");
+    set(drummer("alex"));
+    set(kit(KIT_ROAD));
+    check(engine->settleKit(10s) && sampler.getTelemetry().kitPath == own.u8string(), "And stays when the drummer changes");
+    sampler.unloadSfzKit();
+    check(engine->settleKit(10s) && playing() == KIT_ROAD && sampler.getPersistedKitPath().empty(), "Without it the drummer's kit is back");
+    const auto lost = tmpDir / "lost.sfz";
+    sampler.restoreKitPath(lost);
+    check(engine->settleKit(10s) && playing() == KIT_ROAD && sampler.getPersistedKitPath() == lost.u8string(),
+          "Where a project's SFZ kit is missing, the drummer's kit plays, and the project keeps its path");
+
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+}
+
 void testDuskStudioInstalledSfzDiscovery()
 {
     const auto discovered = dusk_sfz::scanDrumSfzKits(true);
@@ -861,213 +1361,6 @@ void testDrumMixerSoftKneeContinuity()
           "DrumMixer soft-knee limiter asymptotically bounds hot peaks below 1.0");
     check(std::abs(poR[BUS_MAIN][4] + y1001) < 1e-5f,
           "DrumMixer soft-knee limiter is odd-symmetric for negative peaks");
-}
-
-void testAudioAnalyzerChunkScaledSmoothing()
-{
-    // 1. Verify chunk-rate release & attack match configured 5 ms / 100 ms time constants
-    //    at 512-sample blocks once peakEnergy_ is established.
-    {
-        AudioAnalyzer analyzer;
-        analyzer.prepare(48000.0, 512);
-        analyzer.setEnergySmoothing(100.0f); // 5 ms attack, 100 ms release
-
-        std::vector<float> loud(512, 0.8f);
-        std::vector<float> mid(512, 0.4f);
-        std::vector<float> silent(512, 0.0f);
-
-        // Establish peakEnergy_ with 4 loud blocks (~42.7 ms).
-        for (int blk = 0; blk < 4; ++blk)
-            analyzer.processBlock(loud.data(), loud.data(), 512, 120.0, static_cast<double>(blk) * 0.02);
-        check(analyzer.getAnalysis().energy > 0.90f,
-              "AudioAnalyzer reaches peak energy during sustained loud signal");
-
-        // Release: 24 silent blocks (~256 ms = 2.56x the 100 ms release time constant -> ~0.077).
-        for (int blk = 0; blk < 24; ++blk)
-            analyzer.processBlock(silent.data(), silent.data(), 512, 120.0, 1.0 + static_cast<double>(blk) * 0.02);
-        const float afterRelease = analyzer.getAnalysis().energy;
-        check(afterRelease < 0.15f,
-              "AudioAnalyzer release smoothing scales by chunk size (decays below 15% within 256 ms at 512-sample blocks)");
-
-        // Attack: 2 blocks of 0.4 amplitude (~21.3 ms = >4x the 5 ms attack time constant -> ~0.50 of 0.8 peak).
-        for (int blk = 0; blk < 2; ++blk)
-            analyzer.processBlock(mid.data(), mid.data(), 512, 120.0, 2.0 + static_cast<double>(blk) * 0.02);
-        const float afterAttack = analyzer.getAnalysis().energy;
-        check(afterAttack > 0.40f,
-              "AudioAnalyzer attack smoothing scales by chunk size (recovers >40% within 21 ms at 512-sample blocks)");
-    }
-
-    // 2. Verify block-size invariance: identical audio processed in 64-sample vs 1024-sample
-    //    blocks produces matching envelope decay after 150 ms of silence.
-    {
-        AudioAnalyzer a64, a1024;
-        a64.prepare(48000.0, 64);
-        a1024.prepare(48000.0, 1024);
-        a64.setEnergySmoothing(100.0f);
-        a1024.setEnergySmoothing(100.0f);
-
-        const int loudSamples   = 4096; // ~85 ms
-        const int silentSamples = 7168; // ~149 ms
-        std::vector<float> stream(static_cast<size_t>(loudSamples + silentSamples), 0.0f);
-        std::fill_n(stream.begin(), loudSamples, 0.8f);
-
-        for (int pos = 0; pos < static_cast<int>(stream.size()); pos += 64)
-            a64.processBlock(stream.data() + pos, stream.data() + pos, 64, 120.0, 0.0);
-        for (int pos = 0; pos < static_cast<int>(stream.size()); pos += 1024)
-            a1024.processBlock(stream.data() + pos, stream.data() + pos, 1024, 120.0, 0.0);
-
-        const float e64   = a64.getAnalysis().energy;
-        const float e1024 = a1024.getAnalysis().energy;
-        check(std::abs(e64 - e1024) < 0.06f && e64 > 0.10f && e64 < 0.40f,
-              "AudioAnalyzer envelope release is block-size invariant across 64- and 1024-sample blocks");
-    }
-}
-
-void testTransientDetectorSampleRateInvariance()
-{
-    for (double sr : { 44100.0, 192000.0 })
-    {
-        TransientDetector det;
-        det.prepare(sr, 512);
-        det.setSensitivity(0.5f); // Default sensitivity
-
-        const int totalSamples = static_cast<int>(sr * 0.25); // 250 ms
-        std::vector<float> audio(static_cast<size_t>(totalSamples), 0.0f);
-        const int onsetIdx = static_cast<int>(sr * 0.05); // impulse at 50 ms
-        for (int i = onsetIdx; i < totalSamples; ++i)
-        {
-            const float t = static_cast<float>(i - onsetIdx) / static_cast<float>(sr);
-            audio[static_cast<size_t>(i)] = 0.65f * std::exp(-t * 35.0f) * std::sin(6.2831853f * 180.0f * t + 0.5f);
-        }
-
-        TransientEvent events[32];
-        size_t totalFound = 0;
-        for (int pos = 0; pos < totalSamples; pos += 512)
-        {
-            const int n = std::min(512, totalSamples - pos);
-            totalFound += det.processStereo(audio.data() + pos, audio.data() + pos, n, events, 32);
-        }
-        check(totalFound >= 1,
-              sr > 100000.0
-                  ? "TransientDetector triggers on normalized [-1, 1] drum impulse at 192 kHz"
-                  : "TransientDetector triggers on normalized [-1, 1] drum impulse at 44.1 kHz");
-    }
-}
-
-void testGrooveExtractorBarOriginStability()
-{
-    constexpr double kSr  = 48000.0;
-    constexpr double kBpm = 120.0; // 24000 samples/beat, 96000 samples/bar
-    constexpr int    kBlk = 512;
-    const double beatsPerSample = kBpm / (60.0 * kSr);
-
-    FollowModeController ctrl;
-    ctrl.prepare(kSr, kBlk);
-    ctrl.setEnabled(true);
-    ctrl.setTempoSource(1); // Host BPM
-    ctrl.setSensitivity(0.65f);
-
-    const int samplesPerBeat = static_cast<int>(kSr * 60.0 / kBpm); // 24000
-    const int totalSamples   = samplesPerBeat * 16;                 // 4 full bars = 384000 samples
-    std::vector<float> audio(static_cast<size_t>(totalSamples), 0.0f);
-
-    // Place a crisp normalized impulse on EVERY beat (slots 0, 4, 8, 12) across all 4 bars.
-    for (int beat = 0; beat < 16; ++beat)
-    {
-        const int start = beat * samplesPerBeat;
-        const int len   = std::min(1200, totalSamples - start);
-        for (int i = 0; i < len; ++i)
-        {
-            const float t = static_cast<float>(i) / static_cast<float>(kSr);
-            audio[static_cast<size_t>(start + i)] = 0.85f * std::exp(-t * 60.0f);
-        }
-    }
-
-    for (int pos = 0; pos < totalSamples; pos += kBlk)
-    {
-        const int n = std::min(kBlk, totalSamples - pos);
-        const double hostBeats = static_cast<double>(pos) * beatsPerSample;
-        ctrl.processAudio(audio.data() + pos, audio.data() + pos, n, kBpm, hostBeats);
-    }
-
-    const auto& groove = ctrl.getExtractedGroove();
-    check(groove.confidence[0]  > 0.10f, "GrooveExtractor populates beat 1 (slot 0) across multi-block bars");
-    check(groove.confidence[4]  > 0.10f, "GrooveExtractor populates beat 2 (slot 4) without collapsing to slot 0");
-    check(groove.confidence[8]  > 0.10f, "GrooveExtractor populates beat 3 (slot 8) without collapsing to slot 0");
-    check(groove.confidence[12] > 0.10f, "GrooveExtractor populates beat 4 (slot 12) without collapsing to slot 0");
-}
-
-void testTempoTrackerSub200msAndPhaseOffset()
-{
-    // 1. Sub-200 ms 16th-note onset stream @ 100 BPM (150 ms between consecutive onsets).
-    {
-        TempoTracker tracker;
-        tracker.prepare(44100.0);
-        tracker.clearTempoHint();
-
-        const double stepSamples = 44100.0 * 0.150; // 150 ms (< 200 ms min period)
-        for (int i = 0; i < 32; ++i)
-        {
-            const float strength = (i % 4 == 0) ? 0.95f : 0.65f;
-            tracker.addTransient(static_cast<double>(i) * stepSamples, strength, 0);
-        }
-        const auto est = tracker.getTempoEstimate();
-        check(est.confidence > 0.45f,
-              "TempoTracker retains tempo evidence from sub-200 ms 16th-note onset intervals");
-        check(std::abs(est.bpm - 100.0) < 4.0,
-              "TempoTracker converges near 100 BPM from a 150 ms 16th-note stream");
-    }
-
-    // 2. Phase-offset beat train: beats at 11025 + n * 22050 (half-beat offset from sample 0 @ 120 BPM).
-    {
-        TempoTracker tracker;
-        tracker.prepare(44100.0);
-        tracker.clearTempoHint();
-
-        const double beatPeriod = 22050.0; // 120 BPM @ 44.1 kHz
-        const double offset     = 11025.0; // exactly half a beat away from sample 0
-        for (int n = 0; n < 20; ++n)
-            tracker.addTransient(offset + static_cast<double>(n) * beatPeriod, 0.9f, 0);
-
-        const float onBeatPhase   = tracker.getBeatPhase(offset + 20.0 * beatPeriod);
-        const float halfBeatPhase = tracker.getBeatPhase(offset + 20.5 * beatPeriod);
-        const float distFromZero  = std::min(onBeatPhase, 1.0f - onBeatPhase);
-
-        check(distFromZero < 0.05f,
-              "TempoTracker anchors beat phase to observed onset offset (not sample-0 grid)");
-        check(std::abs(halfBeatPhase - 0.5f) < 0.05f,
-              "TempoTracker reports phase ~0.5 midway between offset beats");
-    }
-
-    // 3. A host tempo hint selects the nearest octave: a 180 BPM hint must keep
-    //    an observed 180 BPM instead of halving it via the 80-160 default preference.
-    {
-        TempoTracker tracker;
-        tracker.prepare(44100.0);
-        tracker.setTempoHint(180.0);
-
-        const double beatPeriod = 44100.0 / 3.0; // 180 BPM @ 44.1 kHz
-        for (int n = 0; n < 24; ++n)
-            tracker.addTransient(500.0 + static_cast<double>(n) * beatPeriod, 0.9f, 0);
-
-        const auto est = tracker.getTempoEstimate();
-        check(est.confidence > 0.1f && std::abs(est.bpm - 180.0) < 5.0,
-              "TempoTracker with 180 BPM hint keeps 180 BPM instead of halving to 90");
-    }
-
-    // 4. A raw tempo above the range is folded to the octave in range, not clamped to the
-    //    range limit, even when the limit is closer to the hint: 210 ms is 285.7 / 142.9 BPM.
-    {
-        TempoTracker tracker;
-        tracker.prepare(44100.0);
-        tracker.setTempoHint(180.0);
-
-        for (int n = 0; n < 24; ++n)
-            tracker.addTransient(500.0 + static_cast<double>(n) * 44100.0 * 0.210, 0.9f, 0);
-
-        check(std::abs(tracker.getTempoEstimate().bpm - 142.857) < 3.0,
-              "TempoTracker prefers an octave in range over the clamped raw tempo");
-    }
 }
 
 void testSfzAsyncSampleRateResyncAndPersistedPath()
@@ -1610,7 +1903,10 @@ void testPr1PlayabilityAndCompositionFixes()
         MidiEventBuffer midiOut;
         eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
         check(eng.getTelemetry().styleIndex == 5, "Expansion style override activates");
-        eng.setParameter(PARAM_STYLE, 0.0f); // Same built-in value as before!
+        expCmd.a = -1; // as the editor does: the same built-in value alone could be a host repeating it
+        eng.postCommand(expCmd);
+        eng.setParameter(PARAM_STYLE, 0.0f);
+        eng.processBlock(nullptr, nullptr, pL, pR, 512, midiOut, false, 120.0, 0.0);
         check(eng.getTelemetry().styleIndex == 0,
               "Reselecting stored built-in Style clears expansion style override");
 
@@ -1669,9 +1965,10 @@ void testPr1PlayabilityAndCompositionFixes()
             pR[b] = oR[static_cast<size_t>(b)].data();
         }
         EngineCommand lyr{}; lyr.kind = EngineCommandKind::SetLayerFlags; lyr.a = 0;
-        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetFeelVariations; fv.f0 = 0.0f; fv.f1 = 0.0f;
+        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetPowerVariation; fv.f0 = 0.0f;
         eng.postCommand(lyr);
         eng.postCommand(fv);
+        eng.setParameter(PARAM_HUMANIZE, 0.0f);
         eng.setParameter(PARAM_GROOVE, 0.0f);
         eng.setParameter(PARAM_PUSH_PULL, 0.0f);
         eng.setParameter(PARAM_SWING, 0.0f);
@@ -2439,7 +2736,8 @@ void testPr1MidiExportAndWorkstationStatePersistence()
         engA.midiMap().assign(99, MidiControlTarget::Swing);
 
         EngineCommand lyr{}; lyr.kind = EngineCommandKind::SetLayerFlags; lyr.a = 5; // Groove + Fill, Accent OFF
-        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetFeelVariations; fv.f0 = 0.82f; fv.f1 = 0.33f;
+        EngineCommand fv{};  fv.kind  = EngineCommandKind::SetPowerVariation; fv.f0 = 0.33f;
+        engA.setParameter(PARAM_HUMANIZE, 0.82f);
         EngineCommand pt{};  pt.kind  = EngineCommandKind::SetPocketTrim; pt.a = 1; pt.f0 = 9.5f;
         EngineCommand ed{};  ed.kind  = EngineCommandKind::UpsertLimbEdit;
         ed.limbEdit.step = 6; ed.limbEdit.limb = Limb::LeftHand; ed.limbEdit.piece = DrumPiece::SnareRimshot;
@@ -2493,6 +2791,7 @@ void testPr1MidiExportAndWorkstationStatePersistence()
         check(!engB.accentLayerEnabled() && engB.grooveLayerEnabled() && engB.fillLayerEnabled()
               && std::abs(engB.pocketTrimMs(DrumFamily::Snare) - 9.5f) < 1e-3f,
               "Restored layer flags and pocket trims survive project reload");
+        check(std::abs(engB.powerVariation() - 0.33f) < 1e-3f, "Uneven strength survives project reload");
         check(engB.getArrangerSnapshot().partCount() == engA.getArrangerSnapshot().partCount()
               && engB.getUserEditsSnapshot().find(6, Limb::LeftHand) != nullptr,
               "Restored Arranger parts and Limb Bar Editor edits survive project reload");
@@ -2556,129 +2855,41 @@ void testPr1MidiExportAndWorkstationStatePersistence()
     }
 }
 
-void testPr1AnalyzerMixerAndExtractorFixes()
+// Mute clears the meters, so that unmuting a silent bus does not flash a stale peak.
+void testMuteClearsMeters()
 {
-    // 1. (#19, #20) AudioAnalyzer onset latch counts step once & warm-up confidence doesn't collapse after 2s.
+    DrumMixer mix;
+    mix.prepare(48000.0, 512);
+    std::array<std::vector<float>, kNumMixerBuses> inL, inR, outL, outR;
+    float* piL[kNumMixerBuses]; float* piR[kNumMixerBuses];
+    float* poL[kNumMixerBuses]; float* poR[kNumMixerBuses];
+    for (int b = 0; b < kNumMixerBuses; ++b)
     {
-        AudioAnalyzer az;
-        az.prepare(48000.0, 512);
-        std::vector<float> step(512, 0.5f);
-        // Feed 2.5 seconds of constant 0.5f step (235 blocks of 512 samples).
-        for (int blk = 0; blk < 235; ++blk)
-            az.processBlock(step.data(), step.data(), 512, 120.0, static_cast<double>(blk) * 0.02);
-        const auto res = az.getAnalysis();
-        check(res.onsetDensity < 0.20f,
-              "AudioAnalyzer onset latch counts a single step transition once rather than once per chunk");
-        check(res.confidence > 0.90f,
-              "AudioAnalyzer confidence stays near 1.0 after 2s onset window resets");
+        inL[static_cast<size_t>(b)].assign(512, 0.0f); inR[static_cast<size_t>(b)].assign(512, 0.0f);
+        outL[static_cast<size_t>(b)].assign(512, 0.0f); outR[static_cast<size_t>(b)].assign(512, 0.0f);
+        piL[b] = inL[static_cast<size_t>(b)].data(); piR[b] = inR[static_cast<size_t>(b)].data();
+        poL[b] = outL[static_cast<size_t>(b)].data(); poR[b] = outR[static_cast<size_t>(b)].data();
     }
+    std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.8f);
+    std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.8f);
+    mix.process(piL, piR, poL, poR, 512, 120.0);
+    check(mix.getMeters(BUS_KICK).peakL > 0.3f, "Kick bus meter registers loud audio before mute");
 
-    // 2. (#24) DrumMixer mute clears underlying meter state so unmuting silent bus does not flash stale peak.
-    {
-        DrumMixer mix;
-        mix.prepare(48000.0, 512);
-        std::array<std::vector<float>, kNumMixerBuses> inL, inR, outL, outR;
-        float* piL[kNumMixerBuses]; float* piR[kNumMixerBuses];
-        float* poL[kNumMixerBuses]; float* poR[kNumMixerBuses];
-        for (int b = 0; b < kNumMixerBuses; ++b)
-        {
-            inL[static_cast<size_t>(b)].assign(512, 0.0f); inR[static_cast<size_t>(b)].assign(512, 0.0f);
-            outL[static_cast<size_t>(b)].assign(512, 0.0f); outR[static_cast<size_t>(b)].assign(512, 0.0f);
-            piL[b] = inL[static_cast<size_t>(b)].data(); piR[b] = inR[static_cast<size_t>(b)].data();
-            poL[b] = outL[static_cast<size_t>(b)].data(); poR[b] = outR[static_cast<size_t>(b)].data();
-        }
-        std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.8f);
-        std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.8f);
-        mix.process(piL, piR, poL, poR, 512, 120.0);
-        check(mix.getMeters(BUS_KICK).peakL > 0.3f, "Kick bus meter registers loud audio before mute");
-
-        std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.0f);
-        std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.0f);
-        mix.setChannelMute(BUS_KICK, true);
-        mix.process(piL, piR, poL, poR, 512, 120.0);
-        mix.setChannelMute(BUS_KICK, false);
-        mix.process(piL, piR, poL, poR, 512, 120.0);
-        check(mix.getMeters(BUS_KICK).peakL < 0.01f,
-              "Unmuting DrumMixer bus after mute does not flash stale pre-mute meter peak");
-    }
-
-    // 3. (#27) GrooveExtractor fractional count decay preserves exact mean for repeated +10 ms hits.
-    {
-        GrooveExtractor ge;
-        ge.prepare(48000.0);
-        ge.setAdaptationRate(1.0f);
-        const double samplesPerBar = 96000.0; // 120 BPM @ 48 kHz
-        const double plus10ms = 480.0;        // +10 ms @ 48 kHz
-        for (int bar = 0; bar < 6; ++bar)
-        {
-            const double barStart = static_cast<double>(bar) * samplesPerBar;
-            ge.notifyBarStart(barStart);
-            TransientEvent tr{};
-            tr.timeInSamples = barStart + plus10ms;
-            tr.strength = 0.8f;
-            ge.addTransient(tr, 120.0, barStart);
-        }
-        ge.notifyBarStart(6.0 * samplesPerBar);
-        const float offMs = ge.getExtractedGroove().timingOffsets[0];
-        check(std::abs(offMs - 10.0f) < 0.5f,
-              "GrooveExtractor fractional accumulator decay preserves exact +10 ms mean without bias");
-    }
-
-    // 4. (#37) TransientDetector attack strength discriminates quiet (0.4) vs loud (0.95) steps.
-    {
-        TransientDetector detQuiet, detLoud;
-        detQuiet.prepare(44100.0, 512);
-        detLoud.prepare(44100.0, 512);
-        std::vector<float> quiet(512, 0.0f), loud(512, 0.0f);
-        std::fill(quiet.begin() + 64, quiet.end(), 0.40f);
-        std::fill(loud.begin()  + 64, loud.end(),  0.95f);
-        TransientEvent evQ[8], evL[8];
-        const size_t nQ = detQuiet.processStereo(quiet.data(), quiet.data(), 512, evQ, 8);
-        const size_t nL = detLoud.processStereo(loud.data(), loud.data(), 512, evL, 8);
-        check(nQ >= 1 && nL >= 1 && evL[0].strength > evQ[0].strength + 0.35f,
-              "TransientDetector attack strength differentiates quiet (0.4) vs loud (0.95) attacks");
-    }
-
-    // 5. The attack peak is measured across calls: an attack that starts at 0.4 and rises to
-    //    0.95 within the peak window reports the same event however the audio is cut up.
-    {
-        std::vector<float> audio(2048, 0.0f);
-        std::fill(audio.begin() + 48, audio.begin() + 64, 0.40f);
-        std::fill(audio.begin() + 64, audio.end(), 0.95f);
-        auto detect = [&](int chunk) {
-            TransientDetector det;
-            det.prepare(44100.0, 2048);
-            std::vector<TransientEvent> found;
-            for (int pos = 0; pos < 2048; pos += chunk)
-            {
-                TransientEvent ev[8];
-                const size_t n = det.processStereo(audio.data() + pos, audio.data() + pos,
-                                                   std::min(chunk, 2048 - pos), ev, 8);
-                found.insert(found.end(), ev, ev + n);
-            }
-            return found;
-        };
-        const auto whole = detect(2048);
-        check(whole.size() == 1 && whole[0].strength > 0.94f
-              && whole[0].timeInSamples >= 48.0 && whole[0].timeInSamples < 64.0,
-              "TransientDetector reports the attack peak at the onset time");
-        for (const int chunk : { 512, 64, 50, 17, 1 })
-        {
-            const auto cut = detect(chunk);
-            check(cut.size() == 1 && whole.size() == 1
-                  && cut[0].timeInSamples == whole[0].timeInSamples
-                  && cut[0].strength == whole[0].strength
-                  && cut[0].instrumentCategory == whole[0].instrumentCategory,
-                  "TransientDetector event does not depend on block boundaries");
-        }
-    }
+    std::fill(inL[BUS_KICK].begin(), inL[BUS_KICK].end(), 0.0f);
+    std::fill(inR[BUS_KICK].begin(), inR[BUS_KICK].end(), 0.0f);
+    mix.setChannelMute(BUS_KICK, true);
+    mix.process(piL, piR, poL, poR, 512, 120.0);
+    mix.setChannelMute(BUS_KICK, false);
+    mix.process(piL, piR, poL, poR, 512, 120.0);
+    check(mix.getMeters(BUS_KICK).peakL < 0.01f,
+          "Unmuting DrumMixer bus after mute does not flash stale pre-mute meter peak");
 }
 
 } // namespace
 
 int main()
 {
-    std::cout << "Running GrooveMind v0.2.0 Core Test Suite...\n";
+    std::cout << "Running GrooveMind v0.3.0 Core Test Suite...\n";
     testProceduralStylesAndDrummers();
     testLimbSimulatorPlayabilityAndConflictArbitration();
     testRealTimeFillGenerator();
@@ -2689,25 +2900,26 @@ int main()
     testDuskStudioInstalledSfzDiscovery();
     testEightBusDrumMixer();
     testDrumMixerSoftKneeContinuity();
-    testAudioAnalyzerChunkScaledSmoothing();
-    testTransientDetectorSampleRateInvariance();
-    testGrooveExtractorBarOriginStability();
-    testTempoTrackerSub200msAndPhaseOffset();
     testSfzAsyncSampleRateResyncAndPersistedPath();
     testEngineArrangerLoudnessLiveLoopAndPostSolveMute();
     testEndToEndRealTimeZeroAllocation();
+    testSessionDrummerZeroAllocation();
 #if !defined(_WIN32)
     testCrashLogPosixSemantics();
 #endif
     testPr1PlayabilityAndCompositionFixes();
     testPr1SfzSecurityRoutingAndKeymapFixes();
     testSfzKitSwitchingAndProjectRestore();
+    testBrushKit();
+    testBrushesInSfzKits();
+    testStrokesEnd();
+    testStockKits();
     testPr1MidiExportAndWorkstationStatePersistence();
-    testPr1AnalyzerMixerAndExtractorFixes();
+    testMuteClearsMeters();
 
     if (gFailures == 0)
     {
-        std::cout << "GrooveMindCoreTest (v0.2.0): ALL 23 TEST SUITES PASSED\n";
+        std::cout << "GrooveMindCoreTest (v0.3.0): all tests passed\n";
         return 0;
     }
     std::cerr << "GrooveMindCoreTest: " << gFailures << " FAILURE(S)\n";

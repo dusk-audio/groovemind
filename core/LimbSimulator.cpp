@@ -28,6 +28,12 @@ int layerPriority(EventLayer layer) noexcept
 {
     return static_cast<int>(layer);
 }
+
+// Whether the hit takes one of the drummer's limbs for itself.
+bool occupiesLimb(const DrumEvent& ev) noexcept
+{
+    return !ev.muted && !ev.overdub && !isSustained(ev.piece);
+}
 } // namespace
 
 Limb LimbSimulator::preferredHandFor(DrumPiece piece,
@@ -57,6 +63,8 @@ Limb LimbSimulator::preferredHandFor(DrumPiece piece,
         case DrumPiece::Snare:
         case DrumPiece::SnareRimshot:
         case DrumPiece::SnareSidestick:
+        case DrumPiece::BrushSweep:
+        case DrumPiece::BrushSwirl:
         case DrumPiece::Crash1:
         case DrumPiece::AuxPerc:
             return snareHand;
@@ -130,7 +138,7 @@ LimbBoundaryState LimbSimulator::extractTerminalState(const ComposedBar& bar,
     for (int i = 0; i < bar.count; ++i)
     {
         const auto& ev = bar.events[static_cast<size_t>(i)];
-        if (ev.muted)
+        if (!occupiesLimb(ev))
             continue;
         const size_t lIdx = static_cast<size_t>(ev.limb);
         if (lIdx >= kNumLimbs)
@@ -174,7 +182,7 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
     // Copy non-muted candidates into local fixed array and sort by:
     //   1) layer priority descending (UserEdit > Fill > Accent > Groove) so
     //      higher-priority hits claim limbs across the ENTIRE stroke-conflict
-    //      interval, not only on exact-time ties!
+    //      interval, not only on exact-time ties! Anchors come right after the user's hits.
     //   2) quantized beat time ascending within each priority tier
     //   3) velocity descending
     std::array<DrumEvent, ComposedBar::kMaxEvents> sorted{};
@@ -182,14 +190,18 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
     for (int i = 0; i < candidates.count && n < ComposedBar::kMaxEvents; ++i)
     {
         const auto& ev = candidates.events[static_cast<size_t>(i)];
-        if (!ev.muted)
+        if (occupiesLimb(ev))
             sorted[static_cast<size_t>(n++)] = ev;
     }
 
+    auto rank = [](const DrumEvent& ev) noexcept {
+        const bool ahead = ev.anchor && ev.layer != EventLayer::UserEdit;
+        return ahead ? 2 * layerPriority(EventLayer::UserEdit) - 1 : 2 * layerPriority(ev.layer);
+    };
     stableInsertionSort(sorted.begin(), sorted.begin() + n,
-                        [](const DrumEvent& a, const DrumEvent& b) {
-                            if (layerPriority(a.layer) != layerPriority(b.layer))
-                                return layerPriority(a.layer) > layerPriority(b.layer);
+                        [&](const DrumEvent& a, const DrumEvent& b) {
+                            if (rank(a) != rank(b))
+                                return rank(a) > rank(b);
                             if (std::abs(a.beatPosition - b.beatPosition) > 1e-4)
                                 return a.beatPosition < b.beatPosition;
                             return a.velocity > b.velocity;
@@ -355,12 +367,12 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         if (info.isFootPiece)
         {
             const Limb foot = (ev.piece == DrumPiece::Kick) ? Limb::RightFoot : Limb::LeftFoot;
-            return fitsLimb(foot, timeSec, ev) && addOnLimb(ev, foot);
+            return (ev.asPlayed || fitsLimb(foot, timeSec, ev)) && addOnLimb(ev, foot);
         }
 
         // 3. Hand pieces: determine primary candidate hand and fallback alternate hand.
         const bool userPinnedHand   = (ev.layer == EventLayer::UserEdit && isHandLimb(ev.limb));
-        const bool keepsHand        = userPinnedHand || (candidatesSolved && isHandLimb(ev.limb));
+        const bool keepsHand        = userPinnedHand || ((candidatesSolved || ev.keepHand) && isHandLimb(ev.limb));
         const bool isFillOrFastRoll = (ev.layer == EventLayer::Fill);
         const Limb lastHandUsed     = findLastHandBefore(timeSec);
 
@@ -384,9 +396,11 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
         Limb chosenHand = primaryHand;
         if (!fitsLimb(primaryHand, timeSec, ev))
         {
-            if (userPinnedHand || !fitsLimb(altHand, timeSec, ev))
+            const bool altFits = !userPinnedHand && fitsLimb(altHand, timeSec, ev);
+            if (!altFits && !ev.asPlayed)
                 return false;
-            chosenHand = altHand;
+            if (altFits)
+                chosenHand = altHand;
         }
 
         // Prevent duplicate simultaneous non-flam strikes on the exact same drum piece.
@@ -435,6 +449,43 @@ LimbSimulationStats LimbSimulator::solve(const ComposedBar& candidates,
     }
     stats.droppedConflicts = rejectedCount;
 
+    // A swirl stops for those steps of its hand that the user silenced.
+    auto addSwirl = [&](const DrumEvent& swirl) noexcept
+    {
+        const double stepBeats = candidates.barLengthBeats / static_cast<double>(std::max(1, candidates.subdivisions));
+        const double end = swirl.playedBeat + static_cast<double>(swirl.lengthBeats);
+        double from = swirl.playedBeat;
+        auto stirUntil = [&](double to) noexcept {
+            if (to <= from)
+                return;
+            DrumEvent part    = swirl;
+            part.playedBeat   = from;
+            part.beatPosition = from; // the feel pass goes back to it
+            part.stepIndex    = static_cast<uint8_t>(from / stepBeats + 1e-6);
+            part.lengthBeats  = static_cast<float>(to - from);
+            outBar.add(part);
+        };
+        for (int st = 0; st < candidates.subdivisions && userEdits != nullptr; ++st)
+        {
+            const UserLimbEdit* edit = userEdits->find(static_cast<uint8_t>(st), swirl.limb);
+            if (edit == nullptr || !edit->muteProcedural || edit->addHit)
+                continue;
+            stirUntil(std::min(end, st * stepBeats));
+            from = std::max(from, (st + 1) * stepBeats);
+        }
+        stirUntil(end);
+    };
+    for (int i = 0; i < candidates.count; ++i)
+    {
+        const auto& ev = candidates.events[static_cast<size_t>(i)];
+        if (ev.muted || occupiesLimb(ev))
+            continue;
+        if (isSustained(ev.piece))
+            addSwirl(ev);
+        else
+            outBar.add(ev);
+    }
+
     // Restore chronological nominal beat order for downstream consumers.
     stableInsertionSort(outBar.events.begin(), outBar.events.begin() + outBar.count,
                         [](const DrumEvent& a, const DrumEvent& b) {
@@ -470,7 +521,7 @@ void LimbSimulator::enforcePerformedPlayability(ComposedBar& bar,
         for (int i = 0; i < bar.count; ++i)
         {
             const auto& ev = bar.events[static_cast<size_t>(i)];
-            if (!ev.muted && ev.limb == limb)
+            if (occupiesLimb(ev) && ev.limb == limb)
                 indices[static_cast<size_t>(count++)] = i;
         }
         if (count == 0)
@@ -492,7 +543,7 @@ void LimbSimulator::enforcePerformedPlayability(ComposedBar& bar,
             const double req0 = requiredLimbIntervalSec(b.piece, ev0.piece, limb, drummer) + 1e-4;
             prevFloorSec = std::max(0.0, -b.secBeforeBarStart + req0);
             double t0 = ev0.playedBeat * secPerBeat;
-            if (t0 < prevFloorSec)
+            if (t0 < prevFloorSec && !ev0.asPlayed)
             {
                 t0 = std::min(barEndSec, prevFloorSec);
                 ev0.playedBeat     = t0 / secPerBeat;
@@ -505,6 +556,11 @@ void LimbSimulator::enforcePerformedPlayability(ComposedBar& bar,
         {
             auto& evA = bar.events[static_cast<size_t>(indices[static_cast<size_t>(k - 1)])];
             auto& evB = bar.events[static_cast<size_t>(indices[static_cast<size_t>(k)])];
+
+            // The timing inside a recorded fill is what makes it one. Groove hits next to it
+            // already kept their distance in solve().
+            if (evA.asPlayed || evB.asPlayed)
+                continue;
 
             const double reqSec = requiredLimbIntervalSec(evA.piece, evB.piece, limb, drummer) + 1e-4;
             double tA = evA.playedBeat * secPerBeat;
@@ -571,7 +627,84 @@ void LimbSimulator::enforcePerformedPlayability(ComposedBar& bar,
         }
     }
 
+    fitSwirls(bar, drummer, safeBpm, prevBarBoundary);
     bar.sortByPlayedBeat();
+}
+
+namespace
+{
+// A tap by the stirring hand only takes the brush off the head and puts it down again.
+constexpr double kTapLiftSec  = 0.035;
+constexpr double kTapReturnSec = 0.085;
+constexpr double kShortestSwirlSec = 0.16; // less than that is a scratch, not a swirl
+
+double swirlHandAwaySec(DrumPiece from, DrumPiece to, Limb hand, const DrummerModel& drummer) noexcept
+{
+    const DrumPiece other = isSustained(from) ? to : from;
+    if (pieceToFamily(other) == DrumFamily::Snare)
+        return isSustained(from) ? kTapLiftSec : kTapReturnSec;
+    return LimbSimulator::requiredLimbIntervalSec(from, to, hand, drummer);
+}
+} // namespace
+
+void LimbSimulator::fitSwirls(ComposedBar& bar,
+                              const DrummerModel& drummer,
+                              double bpm,
+                              const LimbBoundaryState* prevBarBoundary) noexcept
+{
+    constexpr int kMaxSwirls = 16;
+    std::array<DrumEvent, kMaxSwirls> swirls{};
+    int numSwirls = 0, kept = 0;
+    for (int i = 0; i < bar.count; ++i)
+    {
+        const DrumEvent ev = bar.events[static_cast<size_t>(i)];
+        if (!isSustained(ev.piece) || ev.muted)
+            bar.events[static_cast<size_t>(kept++)] = ev;
+        else if (numSwirls < kMaxSwirls)
+            swirls[static_cast<size_t>(numSwirls++)] = ev;
+    }
+    bar.count = kept;
+
+    const double beatsPerSec = bpm / 60.0;
+    for (int k = 0; k < numSwirls; ++k)
+    {
+        const DrumEvent& swirl = swirls[static_cast<size_t>(k)];
+        const double end = std::min(bar.barLengthBeats, swirl.playedBeat + static_cast<double>(swirl.lengthBeats));
+        double from = swirl.playedBeat;
+        if (prevBarBoundary != nullptr && isHandLimb(swirl.limb))
+        {
+            const auto& last = prevBarBoundary->limbs[static_cast<size_t>(swirl.limb)];
+            if (last.hasPrev && last.piece != DrumPiece::BrushSweep)
+                from = std::max(from, (swirlHandAwaySec(last.piece, swirl.piece, swirl.limb, drummer) - last.secBeforeBarStart) * beatsPerSec);
+        }
+
+        // Walk from one hit of this hand to the next. Sweeps are part of the stirring.
+        while (from < end)
+        {
+            double away = end, back = end;
+            for (int i = 0; i < kept; ++i)
+            {
+                const auto& ev = bar.events[static_cast<size_t>(i)];
+                if (!occupiesLimb(ev) || ev.limb != swirl.limb || ev.piece == DrumPiece::BrushSweep)
+                    continue;
+                const double leaves  = ev.playedBeat - swirlHandAwaySec(swirl.piece, ev.piece, swirl.limb, drummer) * beatsPerSec;
+                const double returns = ev.playedBeat + swirlHandAwaySec(ev.piece, swirl.piece, swirl.limb, drummer) * beatsPerSec;
+                if (returns > from && leaves < away)
+                {
+                    away = leaves;
+                    back = returns;
+                }
+            }
+            if (away - from >= kShortestSwirlSec * beatsPerSec || (from <= 1e-6 && away >= bar.barLengthBeats - 1e-6))
+            {
+                DrumEvent part = swirl;
+                part.playedBeat  = from;
+                part.lengthBeats = static_cast<float>(away - from);
+                bar.add(part);
+            }
+            from = std::max(back, from + 1e-6);
+        }
+    }
 }
 
 bool LimbSimulator::verifyPlayableClock(const ComposedBar& bar,
@@ -589,8 +722,23 @@ bool LimbSimulator::verifyPlayableClock(const ComposedBar& bar,
     for (int i = 0; i < bar.count && count < ComposedBar::kMaxEvents; ++i)
     {
         const auto& ev = bar.events[static_cast<size_t>(i)];
-        if (!ev.muted)
+        if (occupiesLimb(ev))
             ordered[static_cast<size_t>(count++)] = ev;
+    }
+
+    // A hand cannot stir and strike something at the same time.
+    for (int i = 0; i < bar.count && usePlayedBeat; ++i)
+    {
+        const auto& swirl = bar.events[static_cast<size_t>(i)];
+        if (!isSustained(swirl.piece) || swirl.muted)
+            continue;
+        for (int j = 0; j < count; ++j)
+        {
+            const auto& ev = ordered[static_cast<size_t>(j)];
+            if (ev.limb == swirl.limb && ev.piece != DrumPiece::BrushSweep && ev.playedBeat > swirl.playedBeat + 1e-3
+                && ev.playedBeat < swirl.playedBeat + static_cast<double>(swirl.lengthBeats) - 1e-3)
+                return false;
+        }
     }
 
     stableInsertionSort(ordered.begin(), ordered.begin() + count,

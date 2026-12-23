@@ -9,7 +9,7 @@
 #   ctest --test-dir build --output-on-failure
 
 cmake_minimum_required(VERSION 3.16)
-project(GrooveMind VERSION 0.2.0 LANGUAGES C CXX)
+project(GrooveMind VERSION 0.3.0 LANGUAGES C CXX)
 
 find_package(Threads REQUIRED)
 
@@ -136,28 +136,57 @@ gm_embed_font(kGmFontRegular
     "${GM_SHARED_DAF_DIR}/fonts/BarlowCondensed/BarlowCondensed-Regular.ttf"
     "${GM_GENERATED_DIR}/GrooveMindFontRegular.inc")
 
+# Embed the brush recordings (CC0, see assets/brushes/README.md) as 16-bit words, header left out.
+function(gm_embed_pcm symbol wav out)
+    if(NOT EXISTS "${wav}")
+        message(FATAL_ERROR "gm_embed_pcm(${symbol}): missing ${wav}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${wav}")
+    if(EXISTS "${out}" AND "${out}" IS_NEWER_THAN "${wav}")
+        return()
+    endif()
+    get_filename_component(_pcm_name "${wav}" NAME)
+    file(SIZE "${wav}" _pcm_size)
+    math(EXPR _pcm_words "(${_pcm_size} - 44) / 2")
+    file(READ "${wav}" _pcm_hex OFFSET 44 HEX)
+    string(REGEX REPLACE "(..)(..)" "0x\\2\\1," _pcm_list "${_pcm_hex}")
+    file(WRITE "${out}"
+"// GENERATED at configure time by gm_embed_pcm() from ${_pcm_name}. CC0 1.0.
+static const unsigned short ${symbol}[] = {
+${_pcm_list}
+};
+static constexpr unsigned int ${symbol}_len = ${_pcm_words}u;
+")
+endfunction()
+
+gm_embed_pcm(kGmBrushPcm
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/brushes/brushes.wav"
+    "${GM_GENERATED_DIR}/GrooveMindBrushes.inc")
+
 # Framework-free core library (compiled once, shared by plugin and tests).
 add_library(GrooveMindCore STATIC
     core/StyleModel.cpp
+    core/RecordedFills.cpp
     core/DrummerModel.cpp
     core/LimbSimulator.cpp
     core/FeelEngine.cpp
     core/GrooveComposer.cpp
+    core/SessionDrummer.cpp
     core/SongArranger.cpp
     core/MidiControllerMap.cpp
     core/ExpansionManager.cpp
+    core/BrushKit.cpp
     core/SfzDrumSampler.cpp
     core/DrumMixer.cpp
     core/DrummerEngine.cpp
-    core/AudioAnalyzer.cpp
-    core/TransientDetector.cpp
-    core/TempoTracker.cpp
-    core/GrooveExtractor.cpp
+    core/OnsetDetector.cpp
+    core/TrackFollower.cpp
 )
 set_target_properties(GrooveMindCore PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(GrooveMindCore PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
 )
+target_include_directories(GrooveMindCore PRIVATE "${GM_GENERATED_DIR}")
 target_compile_features(GrooveMindCore PUBLIC cxx_std_17)
 target_compile_definitions(GrooveMindCore PUBLIC
     GROOVEMIND_HAS_DUSK_FIZZ=${GROOVEMIND_HAS_DUSK_FIZZ}
@@ -195,16 +224,26 @@ if(NOT WIN32 AND NOT APPLE)
     target_link_libraries(groovemind PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
-# Copy feel reference Resources/ and Expansions/ README alongside build binaries.
+# Copy feel reference Resources/ and Expansions/ alongside build binaries.
 set(GM_BIN_DIR "${CMAKE_BINARY_DIR}/bin")
+file(GLOB _gm_expansions CONFIGURE_DEPENDS LIST_DIRECTORIES true "${CMAKE_CURRENT_SOURCE_DIR}/Expansions/*")
+set(_gm_stage_expansions)
+foreach(_item IN LISTS _gm_expansions)
+    get_filename_component(_name "${_item}" NAME)
+    if(IS_DIRECTORY "${_item}")
+        list(APPEND _gm_stage_expansions COMMAND "${CMAKE_COMMAND}" -E copy_directory "${_item}" "${GM_BIN_DIR}/Expansions/${_name}")
+    else()
+        list(APPEND _gm_stage_expansions COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_item}" "${GM_BIN_DIR}/Expansions/${_name}")
+    endif()
+endforeach()
 add_custom_target(groovemind_resources ALL
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${GM_BIN_DIR}/Resources"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/Resources" "${GM_BIN_DIR}/Resources"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${GM_BIN_DIR}/Expansions"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/Expansions" "${GM_BIN_DIR}/Expansions"
+    ${_gm_stage_expansions}
     COMMENT "Staging GrooveMind feel reference resources and Expansions directory"
+    VERBATIM
 )
 
 # Optional local user install (off in CI / developer builds unless requested).
@@ -295,5 +334,44 @@ if(GROOVEMIND_BUILD_TESTS)
     add_test(NAME GrooveMindCoreTest COMMAND GrooveMindCoreTest)
     set_tests_properties(GrooveMindCoreTest PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    add_executable(SessionDrummerTest
+        tests/SessionDrummerTest.cpp
+    )
+    target_link_libraries(SessionDrummerTest PRIVATE GrooveMindCore Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(SessionDrummerTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${GM_SHARED_DAF_DIR}"
+        "${GM_SHARED_DAF_DIR}/dsp"
+    )
+    add_test(NAME SessionDrummerTest COMMAND SessionDrummerTest)
+
+    add_executable(TrackFollowerTest
+        tests/TrackFollowerTest.cpp
+    )
+    target_link_libraries(TrackFollowerTest PRIVATE GrooveMindCore Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(TrackFollowerTest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${GM_SHARED_DAF_DIR}"
+        "${GM_SHARED_DAF_DIR}/dsp"
+    )
+    add_test(NAME TrackFollowerTest COMMAND TrackFollowerTest)
+
+    # docs/CONTENT_POLICY.md: nothing that must stay on this machine may be tracked by git.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME ContentPolicy COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_content.py")
+    endif()
+
+    # Dumps the fills the built-in styles make up, for tools/fill_stats.py; not part of a normal build.
+    add_executable(GrooveMindFillDump EXCLUDE_FROM_ALL
+        tools/fill_dump.cpp
+    )
+    target_link_libraries(GrooveMindFillDump PRIVATE GrooveMindCore Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(GrooveMindFillDump PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${GM_SHARED_DAF_DIR}"
+        "${GM_SHARED_DAF_DIR}/dsp"
     )
 endif()

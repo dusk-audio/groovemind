@@ -25,7 +25,7 @@ struct SongPart
 
     // Transition fill at the end of this part leading into the next part.
     bool  transitionFill       = true;
-    int   transitionFillBeats  = 2;     // 1, 2, 4, or 8
+    int   transitionFillBeats  = 2;     // 1, 2, 4, or 8, 0 = automatic
     float transitionIntensity  = 0.65f; // [0..1]
 
     // Repetition fill every N bars within long parts (0 = off, e.g. 4 or 8).
@@ -84,6 +84,21 @@ private:
     bool enabled_  = false;
     bool loopSong_ = true;
 };
+
+// Put what the arranger dictates for a bar on top of the global settings in `ctx`.
+void applyArrangerDecision(CompositionContext& ctx, const ArrangerBarDecision& dec) noexcept;
+
+// Session player: find ctx's bar in its region (the arranger part, or a phrase of
+// `session.regionBars` when `arranger` is null) and work out the fill leading out of it, how the
+// fill before it lands, and the glide towards the next part. Call it once `ctx` is complete.
+// `globals` is the same context before any arranger override; `prevBarFillForced` tells that
+// the user asked for a fill in the bar before. RT-safe.
+void resolveSessionBar(CompositionContext& ctx,
+                       const CompositionContext& globals,
+                       const SongArranger* arranger,
+                       const StyleLibrary& styles,
+                       const DrummerLibrary& drummers,
+                       bool prevBarFillForced = false) noexcept;
 
 // RT-safe LiveLoop buffer: freezes 1, 2, or 4 procedurally composed bars
 // (including limb assignments and feel offsets) for immediate live looping,

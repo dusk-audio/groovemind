@@ -11,17 +11,6 @@ namespace groovemind
 
 namespace
 {
-// Section orchestration modifiers: [Intro, Verse, Pre-Chorus, Chorus, Bridge, Breakdown, Outro].
-struct SectionProfile
-{
-    float densityScale;
-    float velocityScale;
-    float openHatBoost;
-    bool  useChorusOstinato;
-    bool  preferSidestickWhenSoft;
-    bool  allowCrashDownbeat;
-};
-
 constexpr std::array<SectionProfile, 7> kSectionProfiles = {{
     { 0.65f, 0.78f, 0.00f, false, true,  true  }, // 0: Intro
     { 0.85f, 0.88f, 0.05f, false, false, false }, // 1: Verse
@@ -40,7 +29,89 @@ float stepRand(const CompositionContext& ctx, int step, uint32_t salt) noexcept
         static_cast<uint32_t>(ctx.drummerIndex * 37 + ctx.sectionIndex * 11),
         salt));
 }
+
+// If the performed bar leaves no hand or foot free for the cymbal its fill lands on in the next
+// bar, take the last hit in the way out of `candidates`: one of the fill, or of the groove around
+// a fill that is too short to blame, but never a backbeat. Returns whether it did.
+bool dropHitBeforeLanding(const CompositionContext& ctx, const DrummerModel& drummer,
+                          const ComposedBar& performed, ComposedBar& candidates) noexcept
+{
+    const SessionFill& fill = ctx.session.bar.fill;
+    const bool landsOnCymbal = fill.landing == FillLanding::Crash || fill.landing == FillLanding::BothCrashes
+                            || fill.landing == FillLanding::Ride;
+    if (!ctx.session.enabled || !ctx.enableFillLayer || !fill.active || !landsOnCymbal)
+        return false;
+    if (fill.recording >= 0)
+        return false; // recorded right up to its cymbal, which plays in any case
+
+    constexpr double kMarginSec = 0.010; // the cymbal itself may be played a little early
+    const auto end = LimbSimulator::extractTerminalState(performed, drummer, ctx.bpm, true);
+    auto ready = [&](Limb limb, DrumPiece piece) noexcept {
+        const auto& last = end.limbs[static_cast<size_t>(limb)];
+        return !last.hasPrev
+            || last.secBeforeBarStart >= LimbSimulator::requiredLimbIntervalSec(last.piece, piece, limb, drummer) + kMarginSec;
+    };
+
+    // The far cymbals belong to the lead hand: the other one could not make it back in time for
+    // the next backbeat. The near crash suits either hand.
+    const DrumPiece target = fill.landing == FillLanding::Ride ? DrumPiece::Ride : SessionDrummer::landingCrash(fill.seed);
+    const bool right      = ready(Limb::RightHand, target);
+    const bool left       = ready(Limb::LeftHand, target);
+    const bool handsReady = fill.landing == FillLanding::BothCrashes ? right && left
+                          : target == DrumPiece::Crash1              ? right || left
+                          : drummer.leftHanded                       ? left : right;
+    const bool footReady  = ready(Limb::RightFoot, DrumPiece::Kick);
+    if (handsReady && footReady)
+        return false;
+
+    auto lastInTheWay = [&](EventLayer layer) noexcept {
+        int last = -1;
+        for (int i = 0; i < candidates.count; ++i)
+        {
+            const auto& ev = candidates.events[static_cast<size_t>(i)];
+            const bool blocking = getPieceInfo(ev.piece).isFootPiece ? (!footReady && ev.piece == DrumPiece::Kick)
+                                                                     : !handsReady;
+            if (ev.layer == layer && !ev.anchor && blocking && ev.piece != DrumPiece::BrushSwirl
+                && (last < 0 || ev.beatPosition >= candidates.events[static_cast<size_t>(last)].beatPosition))
+                last = i;
+        }
+        return last;
+    };
+    int last = lastInTheWay(EventLayer::Fill);
+    if (last < 0)
+        last = lastInTheWay(EventLayer::Groove);
+    if (last < 0)
+        return false;
+    candidates.events[static_cast<size_t>(last)] = candidates.events[static_cast<size_t>(candidates.count - 1)];
+    --candidates.count;
+    return true;
+}
 } // namespace
+
+const SectionProfile& sectionProfile(int sectionIndex) noexcept
+{
+    return kSectionProfiles[static_cast<size_t>(std::clamp(sectionIndex, 0, 6))];
+}
+
+FollowedRegion followTrack(const CompositionContext& ctx, const StyleModel& style, const DrummerModel& drummer,
+                           int firstBar, int bars, int stride) noexcept
+{
+    if (ctx.follow == nullptr || ctx.followAmount <= 0.0f)
+        return {};
+    // A note of the other track belongs to the step it sounds with, swing included.
+    FeelSettings feel = ctx.feel;
+    feel.sessionTiming = ctx.session.enabled;
+    FollowGrid grid;
+    grid.steps  = style.subdivisions;
+    grid.stride = stride;
+    for (int st = 0; st < grid.steps; ++st)
+    {
+        const double beat = 4.0 * st / grid.steps;
+        grid.tick[static_cast<size_t>(st)] = static_cast<float>(
+            HeardBar::kTicksPerBeat * (beat + FeelEngine::swingOffset(style, drummer, feel, st, beat)));
+    }
+    return { *ctx.follow, firstBar, bars, grid };
+}
 
 bool GrooveComposer::isPieceEnabled(DrumPiece piece, const std::array<bool, 5>& enabled) noexcept
 {
@@ -63,16 +134,15 @@ void GrooveComposer::generateGrooveLayer(const CompositionContext& ctx,
 {
     const int steps = style.subdivisions;
     const double stepBeats = candidates.barLengthBeats / static_cast<double>(steps);
-    const auto& sec = kSectionProfiles[static_cast<size_t>(std::clamp(ctx.sectionIndex, 0, 6))];
+    const auto& sec = sectionProfile(ctx.sectionIndex);
 
-    const float effComplexity = std::clamp(
-        ctx.complexity * sec.densityScale
-        + (ctx.followActive ? (ctx.followDensity - 0.5f) * 0.45f * ctx.followAmount : 0.0f),
-        0.05f, 1.0f);
-    const float effEnergy = std::clamp(
-        ctx.energy * sec.velocityScale
-        + (ctx.followActive ? (ctx.followEnergy - 0.5f) * 0.40f * ctx.followAmount : 0.0f),
-        0.05f, 1.0f);
+    const float effComplexity = std::clamp(ctx.complexity * sec.densityScale, 0.05f, 1.0f);
+    const float effEnergy     = std::clamp(ctx.energy * sec.velocityScale, 0.05f, 1.0f);
+
+    // Four bars of the followed track at a time. Where it has accents the kick goes to those.
+    const int  phraseBar = ctx.barIndex & 3;
+    const auto followed  = followTrack(ctx, style, drummer, ctx.barIndex - phraseBar, 4);
+    const float leaves   = followed.knows(phraseBar) ? 1.0f - 0.6f * std::min(ctx.followAmount, 1.0f) : 1.0f;
 
     // Choose ostinato cymbal based on section, energy, and style.
     DrumPiece ostinatoPiece = sec.useChorusOstinato ? style.chorusOstinatoPiece : style.primaryOstinatoPiece;
@@ -94,21 +164,19 @@ void GrooveComposer::generateGrooveLayer(const CompositionContext& ctx,
         // Let the procedural Fill layer own the fill window (keep subtle kick/foot-hat pulse if sparse).
         const bool inFillZone = (step >= fillStart);
         const double beatPos = static_cast<double>(step) * stepBeats;
-        const int followSlot = std::clamp((step * 16) / std::max(1, steps), 0, 15);
-        const float followBoost = ctx.followActive
-            ? ctx.followAccentGrid[static_cast<size_t>(followSlot)] * 0.35f * ctx.followAmount
-            : 0.0f;
+        const bool  backbeatStep = style.snareWeights[static_cast<size_t>(step)] >= 0.85f;
+        const float followBoost  = backbeatStep ? 0.0f : 1.3f * ctx.followAmount * followed.accent(phraseBar, step);
 
         // 1. Kick drum
         if (isPieceEnabled(DrumPiece::Kick, ctx.familyEnabled) && !inFillZone)
         {
             const float w = style.kickWeights[static_cast<size_t>(step)];
-            if (w > 0.01f)
+            if (w > 0.01f || followBoost > 0.0f)
             {
                 const bool anchor = (w >= 0.85f);
                 const float prob = anchor
                     ? 1.0f
-                    : std::clamp(w * (0.28f + 1.05f * effComplexity + phraseArc) + followBoost, 0.0f, 0.96f);
+                    : std::clamp(leaves * w * (0.28f + 1.05f * effComplexity + phraseArc) + followBoost, 0.0f, 0.96f);
                 if (anchor || stepRand(ctx, step, 0x1001u) < prob)
                 {
                     DrumEvent ev;
@@ -117,7 +185,7 @@ void GrooveComposer::generateGrooveLayer(const CompositionContext& ctx,
                     ev.limb = Limb::RightFoot;
                     ev.layer = EventLayer::Groove;
                     ev.stepIndex = static_cast<uint8_t>(step);
-                    ev.velocity = std::clamp((anchor ? 0.88f : 0.68f) * (0.72f + 0.38f * effEnergy) + followBoost * 0.25f, 0.30f, 1.0f);
+                    ev.velocity = std::clamp((anchor ? 0.88f : 0.68f) * (0.72f + 0.38f * effEnergy) + followBoost * 0.10f, 0.30f, 1.0f);
                     candidates.add(ev);
                 }
             }
@@ -267,7 +335,7 @@ void GrooveComposer::generateAccentLayer(const CompositionContext& ctx,
 
     const int steps = style.subdivisions;
     const double stepBeats = candidates.barLengthBeats / static_cast<double>(steps);
-    const auto& sec = kSectionProfiles[static_cast<size_t>(std::clamp(ctx.sectionIndex, 0, 6))];
+    const auto& sec = sectionProfile(ctx.sectionIndex);
     const int fillStart = (ctx.enableFillLayer && ctx.fillActive)
         ? static_cast<int>(candidates.fillStartStep)
         : steps;
@@ -294,19 +362,11 @@ void GrooveComposer::generateAccentLayer(const CompositionContext& ctx,
         }
     }
 
-    // 2. Mid-bar musical accents: Ride Bell, Open Hat barks, Tom punctuation, Rimshot punches,
-    //    and Audio Follow Mode transient accents.
+    // 2. Mid-bar musical accents: Ride Bell, Open Hat barks, Tom punctuation, Rimshot punches.
     for (int step = 1; step < fillStart; ++step)
     {
         const float aw = style.accentWeights[static_cast<size_t>(step)];
-        const int followSlot = std::clamp((step * 16) / std::max(1, steps), 0, 15);
-        const float followSpike = ctx.followActive
-            ? ctx.followAccentGrid[static_cast<size_t>(followSlot)] * ctx.followAmount
-            : 0.0f;
-
-        const float triggerProb = std::clamp(
-            (aw * 0.35f + followSpike * 0.70f) * accentAmt * (0.4f + 0.8f * ctx.energy),
-            0.0f, 0.85f);
+        const float triggerProb = std::clamp(aw * 0.35f * accentAmt * (0.4f + 0.8f * ctx.energy), 0.0f, 0.85f);
         if (triggerProb < 0.05f || stepRand(ctx, step, 0x6100u) >= triggerProb)
             continue;
 
@@ -331,7 +391,7 @@ void GrooveComposer::generateAccentLayer(const CompositionContext& ctx,
         ev.limb = drummer.leftHanded ? Limb::LeftHand : Limb::RightHand;
         ev.layer = EventLayer::Accent;
         ev.stepIndex = static_cast<uint8_t>(step);
-        ev.velocity = std::clamp(0.74f + 0.24f * ctx.energy + followSpike * 0.15f, 0.55f, 1.0f);
+        ev.velocity = std::clamp(0.74f + 0.24f * ctx.energy, 0.55f, 1.0f);
         ev.flam = (accentPiece == DrumPiece::SnareRimshot || accentPiece == DrumPiece::TomFloor)
                   && (stepRand(ctx, step, 0x6333u) < drummer.flamTendency * 0.5f);
         candidates.add(ev);
@@ -350,7 +410,8 @@ void GrooveComposer::generateFillLayer(const CompositionContext& ctx,
     const double stepBeats = candidates.barLengthBeats / static_cast<double>(steps);
     const int stepsPerBeat = steps / 4; // 4 for 16ths, 3 for triplets
 
-    int fillBeatsThisBar = std::clamp(ctx.fillLengthBeats, 1, 8);
+    // Only the session player works out a length of its own; here automatic means two beats.
+    int fillBeatsThisBar = ctx.fillLengthBeats > 0 ? std::min(ctx.fillLengthBeats, 8) : 2;
     if (fillBeatsThisBar > 4)
         fillBeatsThisBar = 4; // 2-bar fill covers full bar on bar 0 and bar 1
 
@@ -652,8 +713,39 @@ void GrooveComposer::applyUserEdits(const UserBarEditSet& edits,
             ev.timingOffsetMs = std::clamp(ed.timingOffsetMs, -30.0f, 30.0f);
             ev.layer          = EventLayer::UserEdit;
             ev.stepIndex      = ed.step;
+            ev.lengthBeats    = usualLengthBeats(ed.piece);
             candidates.add(ev);
         }
+    }
+}
+
+LimbSimulationStats GrooveComposer::perform(const CompositionContext& ctx,
+                                            const StyleModel& style,
+                                            const DrummerModel& drummer,
+                                            const FeelEngine& feelEngine,
+                                            ComposedBar& candidates,
+                                            ComposedBar& outBar,
+                                            const LimbBoundaryState* prevBarBoundary,
+                                            const UserBarEditSet* userEdits) const noexcept
+{
+    FeelSettings feel  = ctx.feel;
+    feel.sessionTiming = ctx.session.enabled;
+
+    constexpr int kMaxDropped = 4;
+    for (int dropped = 0;; ++dropped)
+    {
+        // Biomechanical 4-limb playability solver (resolves all layer/reach/boundary conflicts).
+        // It also applies the user's lane mutes and replacements against the resolved limbs, so
+        // neither open-handed assignment nor hand reassignment breaks them.
+        const LimbSimulationStats stats =
+            limbSim_.solve(candidates, drummer, ctx.bpm, outBar, prevBarBoundary, userEdits);
+
+        // Advanced feel modeling (pocket delays, push/pull, swing, power/timing variation)
+        // with post-feel playability preservation.
+        feelEngine.apply(outBar, style, drummer, feel, ctx.bpm, prevBarBoundary);
+
+        if (dropped == kMaxDropped || !dropHitBeforeLanding(ctx, drummer, outBar, candidates))
+            return stats;
     }
 }
 
@@ -678,32 +770,32 @@ LimbSimulationStats GrooveComposer::composeBar(const CompositionContext& ctx,
     candidates.sectionIndex   = ctx.sectionIndex;
     candidates.fillStartStep  = static_cast<uint8_t>(style.subdivisions);
 
-    // 1. Real-time fill layer first sets candidates.fillStartStep if fill is active.
-    if (ctx.enableFillLayer && ctx.fillActive)
-        generateFillLayer(ctx, style, drummer, candidates);
+    if (ctx.session.enabled)
+    {
+        // Region-aware session player: all three layers come from one plan.
+        SessionDrummer::compose(ctx, style, drummer, candidates);
+    }
+    else
+    {
+        // 1. Real-time fill layer first sets candidates.fillStartStep if fill is active.
+        if (ctx.enableFillLayer && ctx.fillActive)
+            generateFillLayer(ctx, style, drummer, candidates);
 
-    // 2. Procedural Groove layer (foundational style + drummer rhythm grammar).
-    if (ctx.enableGrooveLayer)
-        generateGrooveLayer(ctx, style, drummer, candidates);
+        // 2. Procedural Groove layer (foundational style + drummer rhythm grammar).
+        if (ctx.enableGrooveLayer)
+            generateGrooveLayer(ctx, style, drummer, candidates);
 
-    // 3. Procedural Accent layer (simultaneously stackable without unrealistic clashes).
-    if (ctx.enableAccentLayer)
-        generateAccentLayer(ctx, style, drummer, candidates);
+        // 3. Procedural Accent layer (simultaneously stackable without unrealistic clashes).
+        if (ctx.enableAccentLayer)
+            generateAccentLayer(ctx, style, drummer, candidates);
+    }
 
     // 4. Limb-centric Bar Editor user additions (highest priority).
     if (userEdits != nullptr && userEdits->count > 0)
         applyUserEdits(*userEdits, ctx, candidates);
 
-    // 5. Biomechanical 4-limb playability solver (resolves all layer/reach/boundary conflicts).
-    //    It also applies the user's lane mutes and replacements against the resolved limbs, so
-    //    neither open-handed assignment nor hand reassignment breaks them.
-    const LimbSimulationStats stats = limbSim_.solve(candidates, drummer, ctx.bpm, outBar, prevBarBoundary, userEdits);
-
-    // 6. Advanced feel modeling (pocket delays, push/pull, swing, power/timing variation)
-    //    with post-feel playability preservation.
-    feelEngine.apply(outBar, style, drummer, ctx.feel, ctx.bpm, prevBarBoundary);
-
-    return stats;
+    // 5. Limbs and feel.
+    return perform(ctx, style, drummer, feelEngine, candidates, outBar, prevBarBoundary, userEdits);
 }
 
 } // namespace groovemind

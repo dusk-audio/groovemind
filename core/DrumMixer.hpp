@@ -183,7 +183,7 @@ private:
     std::atomic<bool>  delayEnabled_  { true };
     std::atomic<int>   delaySyncIdx_  { 1 };
     std::atomic<float> delayFeedback_ { 0.34f };
-    std::atomic<float> delayMix_      { 0.25f };
+    std::atomic<float> delayMix_      { 0.0f };
     std::atomic<float> delayToneHz_   { 4200.0f };
     std::atomic<float> delayPingPong_ { 0.55f };
 

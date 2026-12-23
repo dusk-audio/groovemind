@@ -36,6 +36,14 @@ Testing/
 *.flac
 *.mp3
 *.ogg
+# The built-in brush kit is made of this one
+!assets/brushes/brushes.wav
+
+# Expansion packs stay on the machine they were made on, except the one that comes with GrooveMind.
+# The sample pack is large; tools/make_drum_kits.py rebuilds it from the CC0 libraries.
+/Expansions/*.gmpak/
+!/Expansions/GrooveMind Fills.gmpak/
+/Expansions/*.gmpak.build/
 
 # Python / ML scratch
 *.npz

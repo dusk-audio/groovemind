@@ -32,10 +32,6 @@ static constexpr const char* kMixerBusNames[kNumMixerBuses] = {
     "Main Mix", "Kick", "Snare", "Hi-Hat", "Toms", "Overheads", "Room", "Aux / Perc"
 };
 
-static constexpr const char* kMixerBusShortNames[kNumMixerBuses] = {
-    "MAIN", "KICK", "SNARE", "HIHAT", "TOMS", "OH", "ROOM", "PERC"
-};
-
 enum class DrumPiece : uint8_t
 {
     Kick = 0,
@@ -54,6 +50,8 @@ enum class DrumPiece : uint8_t
     Ride,
     RideBell,
     AuxPerc,
+    BrushSweep, // one stroke of a wire brush across the snare head
+    BrushSwirl, // a brush stirring on it, for as long as DrumEvent::lengthBeats says
     Count
 };
 
@@ -85,10 +83,6 @@ static constexpr int kNumLimbs = static_cast<int>(Limb::Count);
 
 static constexpr const char* kLimbNames[kNumLimbs] = {
     "Right Hand", "Left Hand", "Right Foot", "Left Foot"
-};
-
-static constexpr const char* kLimbShortNames[kNumLimbs] = {
-    "RH", "LH", "RF", "LF"
 };
 
 enum class EventLayer : uint8_t
@@ -146,30 +140,46 @@ struct DrumPieceInfo
     float       height3D;    // Shell depth (0 for cymbals)
 };
 
-// Standard 5-piece studio kit geometry (right-handed layout; mirrored for lefty).
+// Standard 5-piece studio kit geometry (right-handed layout; mirrored for lefty). Neither General
+// MIDI nor SM Drums has notes for sweeps and swirls: 17 and 22 are free in both, and there are brush
+// kits that have theirs on these.
 static constexpr std::array<DrumPieceInfo, kNumDrumPieces> kDrumPieceInfo = {{
-    { DrumPiece::Kick,           "Kick",            "KCK", DrumFamily::Kick,   BUS_KICK,      36, 36, 0, false, true,  {  0.05f, 0.30f,  0.58f }, 0.28f, 0.44f },
-    { DrumPiece::Snare,          "Snare",           "SNR", DrumFamily::Snare,  BUS_SNARE,     38, 38, 0, false, false, { -0.24f, 0.68f,  0.34f }, 0.18f, 0.14f },
-    { DrumPiece::SnareRimshot,   "Snare Rimshot",   "RIM", DrumFamily::Snare,  BUS_SNARE,     40, 40, 0, false, false, { -0.24f, 0.70f,  0.34f }, 0.18f, 0.14f },
-    { DrumPiece::SnareSidestick, "Sidestick",       "STK", DrumFamily::Snare,  BUS_SNARE,     37, 37, 0, false, false, { -0.24f, 0.70f,  0.34f }, 0.18f, 0.14f },
-    { DrumPiece::HiHatClosed,    "Hi-Hat Closed",   "HHC", DrumFamily::HiHat,  BUS_HIHAT,     42, 42, 1, true,  false, { -0.52f, 0.90f,  0.40f }, 0.18f, 0.02f },
-    { DrumPiece::HiHatOpen,      "Hi-Hat Open",     "HHO", DrumFamily::HiHat,  BUS_HIHAT,     46, 46, 1, true,  false, { -0.52f, 0.92f,  0.40f }, 0.18f, 0.04f },
-    { DrumPiece::HiHatPedal,     "Hi-Hat Pedal",    "HHP", DrumFamily::HiHat,  BUS_HIHAT,     44, 50, 1, true,  true,  { -0.46f, 0.12f,  0.42f }, 0.12f, 0.03f },
-    { DrumPiece::TomHigh,        "High Tom",        "TM1", DrumFamily::Tom,    BUS_TOMS,      48, 48, 0, false, false, { -0.18f, 0.95f,  0.64f }, 0.15f, 0.22f },
-    { DrumPiece::TomMid,         "Mid Tom",         "TM2", DrumFamily::Tom,    BUS_TOMS,      47, 47, 0, false, false, {  0.14f, 0.93f,  0.66f }, 0.17f, 0.24f },
-    { DrumPiece::TomLow,         "Low Tom",         "TM3", DrumFamily::Tom,    BUS_TOMS,      45, 45, 0, false, false, {  0.44f, 0.76f,  0.50f }, 0.19f, 0.28f },
-    { DrumPiece::TomFloor,       "Floor Tom",       "FLR", DrumFamily::Tom,    BUS_TOMS,      43, 43, 0, false, false, {  0.50f, 0.66f,  0.22f }, 0.21f, 0.40f },
-    { DrumPiece::Crash1,         "Crash Left",      "CR1", DrumFamily::Cymbal, BUS_OVERHEADS, 49, 56, 0, true,  false, { -0.56f, 1.24f,  0.72f }, 0.23f, 0.01f },
-    { DrumPiece::Crash2,         "Crash Right",     "CR2", DrumFamily::Cymbal, BUS_OVERHEADS, 57, 57, 0, true,  false, {  0.54f, 1.26f,  0.72f }, 0.24f, 0.01f },
-    { DrumPiece::Ride,           "Ride",            "RDE", DrumFamily::Cymbal, BUS_OVERHEADS, 51, 62, 0, true,  false, {  0.56f, 1.06f,  0.44f }, 0.26f, 0.01f },
-    { DrumPiece::RideBell,       "Ride Bell",       "BEL", DrumFamily::Cymbal, BUS_OVERHEADS, 53, 63, 0, true,  false, {  0.56f, 1.08f,  0.44f }, 0.09f, 0.03f },
-    { DrumPiece::AuxPerc,        "Aux / Perc",      "PRC", DrumFamily::Perc,   BUS_AUX_PERC,  54, 70, 0, false, false, { -0.58f, 0.84f,  0.14f }, 0.13f, 0.06f },
+    { DrumPiece::Kick,           "Kick",            "Kick",    DrumFamily::Kick,   BUS_KICK,      36, 36, 0, false, true,  {  0.05f, 0.30f,  0.58f }, 0.28f, 0.44f },
+    { DrumPiece::Snare,          "Snare",           "Snare",   DrumFamily::Snare,  BUS_SNARE,     38, 38, 0, false, false, { -0.24f, 0.68f,  0.34f }, 0.18f, 0.14f },
+    { DrumPiece::SnareRimshot,   "Snare Rimshot",   "Rim",     DrumFamily::Snare,  BUS_SNARE,     40, 40, 0, false, false, { -0.24f, 0.70f,  0.34f }, 0.18f, 0.14f },
+    { DrumPiece::SnareSidestick, "Sidestick",       "Side",    DrumFamily::Snare,  BUS_SNARE,     37, 37, 0, false, false, { -0.24f, 0.70f,  0.34f }, 0.18f, 0.14f },
+    { DrumPiece::HiHatClosed,    "Hi-Hat Closed",   "Hat",     DrumFamily::HiHat,  BUS_HIHAT,     42, 42, 1, true,  false, { -0.52f, 0.90f,  0.40f }, 0.18f, 0.02f },
+    { DrumPiece::HiHatOpen,      "Hi-Hat Open",     "Open",    DrumFamily::HiHat,  BUS_HIHAT,     46, 46, 1, true,  false, { -0.52f, 0.92f,  0.40f }, 0.18f, 0.04f },
+    { DrumPiece::HiHatPedal,     "Hi-Hat Pedal",    "Pedal",   DrumFamily::HiHat,  BUS_HIHAT,     44, 50, 1, true,  true,  { -0.46f, 0.12f,  0.42f }, 0.12f, 0.03f },
+    { DrumPiece::TomHigh,        "High Tom",        "Tom 1",   DrumFamily::Tom,    BUS_TOMS,      48, 48, 0, false, false, { -0.18f, 0.95f,  0.64f }, 0.15f, 0.22f },
+    { DrumPiece::TomMid,         "Mid Tom",         "Tom 2",   DrumFamily::Tom,    BUS_TOMS,      47, 47, 0, false, false, {  0.14f, 0.93f,  0.66f }, 0.17f, 0.24f },
+    { DrumPiece::TomLow,         "Low Tom",         "Tom 3",   DrumFamily::Tom,    BUS_TOMS,      45, 45, 0, false, false, {  0.44f, 0.76f,  0.50f }, 0.19f, 0.28f },
+    { DrumPiece::TomFloor,       "Floor Tom",       "Floor",   DrumFamily::Tom,    BUS_TOMS,      43, 43, 0, false, false, {  0.50f, 0.66f,  0.22f }, 0.21f, 0.40f },
+    { DrumPiece::Crash1,         "Crash Left",      "Crash L", DrumFamily::Cymbal, BUS_OVERHEADS, 49, 56, 0, true,  false, { -0.56f, 1.24f,  0.72f }, 0.23f, 0.01f },
+    { DrumPiece::Crash2,         "Crash Right",     "Crash R", DrumFamily::Cymbal, BUS_OVERHEADS, 57, 57, 0, true,  false, {  0.54f, 1.26f,  0.72f }, 0.24f, 0.01f },
+    { DrumPiece::Ride,           "Ride",            "Ride",    DrumFamily::Cymbal, BUS_OVERHEADS, 51, 62, 0, true,  false, {  0.56f, 1.06f,  0.44f }, 0.26f, 0.01f },
+    { DrumPiece::RideBell,       "Ride Bell",       "Bell",    DrumFamily::Cymbal, BUS_OVERHEADS, 53, 63, 0, true,  false, {  0.56f, 1.08f,  0.44f }, 0.09f, 0.03f },
+    { DrumPiece::AuxPerc,        "Aux / Perc",      "Perc",    DrumFamily::Perc,   BUS_AUX_PERC,  54, 70, 0, false, false, { -0.58f, 0.84f,  0.14f }, 0.13f, 0.06f },
+    { DrumPiece::BrushSweep,     "Brush Sweep",     "Sweep",   DrumFamily::Snare,  BUS_SNARE,     17, 17, 0, false, false, { -0.24f, 0.68f,  0.34f }, 0.18f, 0.14f },
+    { DrumPiece::BrushSwirl,     "Brush Swirl",     "Swirl",   DrumFamily::Snare,  BUS_SNARE,     22, 22, 0, false, false, { -0.24f, 0.68f,  0.34f }, 0.18f, 0.14f },
 }};
 
 inline const DrumPieceInfo& getPieceInfo(DrumPiece p) noexcept
 {
     const auto idx = static_cast<size_t>(p);
     return kDrumPieceInfo[idx < kDrumPieceInfo.size() ? idx : 0];
+}
+
+// Sounds for as long as the hand keeps moving. Everything else is struck and rings by itself.
+inline constexpr bool isSustained(DrumPiece p) noexcept
+{
+    return p == DrumPiece::BrushSwirl;
+}
+
+// How long a sweep or swirl lasts, in beats, where nobody says otherwise. 0 = struck.
+inline constexpr float usualLengthBeats(DrumPiece p) noexcept
+{
+    return p == DrumPiece::BrushSweep ? 0.5f : isSustained(p) ? 1.0f : 0.0f;
 }
 
 inline uint8_t pieceToMidiNote(DrumPiece p, KitKeymap map = KitKeymap::GM) noexcept
@@ -180,6 +190,9 @@ inline uint8_t pieceToMidiNote(DrumPiece p, KitKeymap map = KitKeymap::GM) noexc
 
 inline DrumPiece midiNoteToPiece(int midiNote, KitKeymap map = KitKeymap::GM) noexcept
 {
+    if (midiNote == 17) return DrumPiece::BrushSweep;
+    if (midiNote == 22) return DrumPiece::BrushSwirl;
+
     if (map == KitKeymap::SMDrums)
     {
         switch (midiNote)
@@ -254,7 +267,15 @@ struct DrumEvent
     uint8_t    stepIndex      = 0;     // Quantized grid step [0, subdivisions - 1]
     bool       muted          = false;
     bool       flam           = false;
+    bool       overdub        = false; // Played by a second person (percussion), so it needs no limb
+    bool       anchor         = false; // The groove hangs on it: claims its limb before other procedural hits
+    bool       keepHand       = false; // `limb` is the hand the player means to use, not a first guess
+    bool       asPlayed       = false; // From a recorded performance: real hands managed it, so it is never refused
+    float      lengthBeats    = 0.0f;  // How long a sweep or swirl lasts; 0 for everything that is struck
 };
+
+// Notes that last as long as a sweep or swirl end this much early: the next one has the same pitch.
+static constexpr double kNoteGapBeats = 0.02;
 
 // Strictly allocation-free stable sort for small RT event arrays (never calls
 // std::get_temporary_buffer / operator new like std::stable_sort does).

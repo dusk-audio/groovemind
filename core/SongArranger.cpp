@@ -65,7 +65,7 @@ bool SongArranger::addPart(const SongPart& p) noexcept
     SongPart clean = p;
     clean.sectionIndex = std::clamp(clean.sectionIndex, 0, 6);
     clean.bars = std::clamp(clean.bars, 1, 32);
-    clean.transitionFillBeats = std::clamp(clean.transitionFillBeats, 1, 8);
+    clean.transitionFillBeats = std::clamp(clean.transitionFillBeats, 0, 8);
     clean.repetitionFillEvery = std::clamp(clean.repetitionFillEvery, 0, 16);
     clean.repetitionFillBeats = std::clamp(clean.repetitionFillBeats, 1, 4);
     parts_[static_cast<size_t>(count_++)] = clean;
@@ -193,6 +193,161 @@ ArrangerBarDecision SongArranger::evaluateBar(int absoluteBar) const noexcept
     }
 
     return out;
+}
+
+void applyArrangerDecision(CompositionContext& ctx, const ArrangerBarDecision& dec) noexcept
+{
+    ctx.sectionIndex    = dec.sectionIndex;
+    ctx.barInSection    = dec.barInPart;
+    ctx.crashOnDownbeat = dec.crashOnDownbeat;
+    if (dec.energyOverride >= 0.0f)     ctx.energy     = dec.energyOverride;
+    if (dec.complexityOverride >= 0.0f) ctx.complexity = dec.complexityOverride;
+    if (dec.loudnessOverride >= 0.0f)
+    {
+        ctx.loudness      = dec.loudnessOverride;
+        ctx.feel.loudness = dec.loudnessOverride;
+    }
+    if (dec.triggerFill)
+    {
+        ctx.fillActive      = true;
+        ctx.fillLengthBeats = dec.fillLengthBeats;
+        ctx.fillBarOffset   = dec.fillBarOffset;
+        ctx.fillIntensity   = dec.fillIntensity;
+    }
+}
+
+namespace
+{
+constexpr double kBeatsPerBar = 4.0;
+
+struct RegionBar
+{
+    int  region  = 0;
+    int  bar     = 0;
+    int  bars    = 8;
+    bool endFill = true; // may the region close with a fill nobody asked for?
+
+    bool isLast() const noexcept { return bar + 1 >= bars; }
+};
+
+RegionBar locateBar(const CompositionContext& ctx, const SongArranger* arranger) noexcept
+{
+    if (arranger != nullptr)
+    {
+        const auto dec = arranger->evaluateBar(ctx.barIndex);
+        return { dec.partIndex, dec.barInPart, dec.partTotalBars, arranger->part(dec.partIndex).transitionFill };
+    }
+    const int bars = std::max(1, ctx.session.regionBars);
+    return { ctx.barIndex / bars, ctx.barIndex % bars, bars, true };
+}
+
+SessionFill fillLeadingOut(const CompositionContext& ctx,
+                           const RegionBar& at,
+                           const StyleModel& style,
+                           const DrummerModel& drummer) noexcept
+{
+    auto plan = [&](int bar, bool force) noexcept {
+        if (!force && !at.endFill && bar + 1 >= at.bars)
+            return SessionFill{};
+        return SessionDrummer::planFill(ctx, style, drummer, bar, at.bars, at.region, force);
+    };
+
+    SessionFill fill = plan(at.bar, ctx.fillActive);
+    if (ctx.fillLengthBeats <= 4 || at.isLast())
+        return fill;
+
+    // First bar of a two-bar fill: play through, the next bar brings the landing.
+    const bool opensTwoBars = ctx.fillActive ? ctx.fillBarOffset == 0
+                                             : !fill.active && plan(at.bar + 1, false).active;
+    if (opensTwoBars)
+    {
+        fill           = plan(at.bar, true);
+        if (fill.recording < 0) // a recorded one is as long as it is
+            fill.startStep = 0;
+        fill.landing   = FillLanding::None;
+    }
+    return fill;
+}
+} // namespace
+
+void resolveSessionBar(CompositionContext& ctx,
+                       const CompositionContext& globals,
+                       const SongArranger* arranger,
+                       const StyleLibrary& styles,
+                       const DrummerLibrary& drummers,
+                       bool prevBarFillForced) noexcept
+{
+    if (!ctx.session.enabled)
+        return;
+
+    const StyleModel&   style   = styles.get(ctx.styleIndex);
+    const DrummerModel& drummer = drummers.get(ctx.drummerIndex);
+    const RegionBar     at      = locateBar(ctx, arranger);
+
+    auto contextAt = [&](int barIndex) noexcept {
+        CompositionContext other = globals;
+        other.barIndex = barIndex;
+        if (arranger != nullptr)
+            applyArrangerDecision(other, arranger->evaluateBar(barIndex));
+        return other;
+    };
+
+    SessionBarState state{};
+    state.barInRegion = at.bar;
+    state.regionBars  = at.bars;
+
+    if (ctx.enableFillLayer)
+    {
+        state.fill = fillLeadingOut(ctx, at, style, drummer);
+        if (ctx.barIndex > 0)
+        {
+            CompositionContext before = contextAt(ctx.barIndex - 1);
+            if (prevBarFillForced)
+            {
+                before.fillActive      = true;
+                before.fillLengthBeats = std::min(before.fillLengthBeats, 4);
+            }
+            const SessionFill last = fillLeadingOut(before, locateBar(before, arranger), style, drummer);
+            if (last.active)
+            {
+                state.landing     = last.landing;
+                state.landingSeed = last.seed;
+                state.landingRecorded = last.recording >= 0;
+            }
+        }
+    }
+
+    // A new part announces itself even when nothing led into it.
+    if (state.landing == FillLanding::None && ctx.crashOnDownbeat && ctx.familyEnabled[4]
+        && sectionProfile(ctx.sectionIndex).allowCrashDownbeat)
+    {
+        state.landing     = FillLanding::Crash;
+        state.landingSeed = proceduralHash(ctx.session.fillSeed, static_cast<uint32_t>(at.region + 1), 0u);
+    }
+
+    // Two fills in a row: the hands finish the first one before they start the next.
+    if (state.fill.active)
+        state.fill.startStep = std::max(state.fill.startStep,
+                                        SessionDrummer::firstStepAfterLanding(ctx, style, drummer, state.landing, state.landingSeed));
+
+    if (ctx.enableFillLayer && !ctx.fillActive)
+        state.midFill = SessionDrummer::planMidBarFill(ctx, style, drummer, at.bar, at.bars, at.region,
+                                                       state.landing, state.landingSeed);
+
+    if (arranger != nullptr)
+    {
+        const int    barsLeft = at.bars - at.bar;
+        const double length   = std::clamp(static_cast<double>(at.bars) * 0.5, 1.0, 8.0);
+        const double start    = static_cast<double>(barsLeft) * kBeatsPerBar - length;
+        if (start < kBeatsPerBar)
+        {
+            state.glideTarget    = SessionDrummer::intensity(contextAt(ctx.barIndex + barsLeft));
+            state.glideStartBeat = start;
+            state.glideBeats     = length;
+        }
+    }
+
+    ctx.session.bar = state;
 }
 
 } // namespace groovemind

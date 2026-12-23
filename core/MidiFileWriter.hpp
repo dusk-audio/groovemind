@@ -65,7 +65,12 @@ public:
         msgs.reserve(bars.size() * 64);
 
         double barStartBeat = 0.0;
-        const uint32_t noteDurTicks = kPpq / 8; // crisp 32nd-note drum gate
+        // A crisp 32nd-note gate for hits. Sweeps and swirls last as long as they are played, minus
+        // a moment, so that one swirl does not cut off the next.
+        auto lengthInTicks = [](const DrumEvent& ev) {
+            const double gate = std::max(1.0 / 8.0, static_cast<double>(ev.lengthBeats) - kNoteGapBeats);
+            return static_cast<uint32_t>(std::llround(gate * static_cast<double>(kPpq)));
+        };
 
         for (const auto& bar : bars)
         {
@@ -82,7 +87,7 @@ public:
 
                 // Channel 10 (0-based channel 9)
                 msgs.push_back({ tickOn, 0x99u, note, vel, 1u });
-                msgs.push_back({ tickOn + noteDurTicks, 0x89u, note, 0u, 0u });
+                msgs.push_back({ tickOn + lengthInTicks(ev), 0x89u, note, 0u, 0u });
             }
             barStartBeat += bar.barLengthBeats;
         }
@@ -191,7 +196,23 @@ public:
                                                   const CompositionContext& baseCtx,
                                                   KitKeymap keymap = KitKeymap::GM)
     {
-        const int total = std::max(1, arranger.totalBars());
+        return exportBars(&arranger, 0, arranger.totalBars(), composer, styles, drummers,
+                          feelEngine, baseCtx, nullptr, keymap, "GrooveMind Arrangement");
+    }
+
+    // Compose `numBars` bars from `firstBar` on, each one from where the hands and feet of the bar
+    // before it ended up. `arranger` and `userEdits` may be null.
+    static std::vector<ComposedBar> composeBars(const SongArranger* arranger,
+                                                int firstBar,
+                                                int numBars,
+                                                const GrooveComposer& composer,
+                                                const StyleLibrary& styles,
+                                                const DrummerLibrary& drummers,
+                                                const FeelEngine& feelEngine,
+                                                const CompositionContext& baseCtx,
+                                                const UserBarEditSet* userEdits)
+    {
+        const int total = std::max(1, numBars);
         std::vector<ComposedBar> bars;
         bars.reserve(static_cast<size_t>(total));
 
@@ -200,33 +221,38 @@ public:
 
         for (int b = 0; b < total; ++b)
         {
-            const auto dec = arranger.evaluateBar(b);
             CompositionContext ctx = baseCtx;
-            ctx.barIndex        = b;
-            ctx.barInSection    = dec.barInPart;
-            ctx.sectionIndex    = dec.sectionIndex;
-            ctx.fillActive      = dec.triggerFill;
-            ctx.fillLengthBeats = dec.fillLengthBeats;
-            ctx.fillBarOffset   = dec.fillBarOffset;
-            ctx.fillIntensity   = dec.fillIntensity;
-            ctx.crashOnDownbeat = dec.crashOnDownbeat;
-            if (dec.energyOverride >= 0.0f)     ctx.energy     = dec.energyOverride;
-            if (dec.complexityOverride >= 0.0f) ctx.complexity = dec.complexityOverride;
-            if (dec.loudnessOverride >= 0.0f)
-            {
-                ctx.loudness      = dec.loudnessOverride;
-                ctx.feel.loudness = dec.loudnessOverride;
-            }
+            ctx.barIndex = firstBar + b;
+            if (arranger != nullptr)
+                applyArrangerDecision(ctx, arranger->evaluateBar(ctx.barIndex));
+            resolveSessionBar(ctx, baseCtx, arranger, styles, drummers);
 
             ComposedBar bar;
-            composer.composeBar(ctx, styles, drummers, feelEngine, nullptr, bar,
+            composer.composeBar(ctx, styles, drummers, feelEngine, userEdits, bar,
                                 hasPrevBoundary ? &prevBoundary : nullptr);
             prevBoundary    = LimbSimulator::extractTerminalState(bar, drummers.get(ctx.drummerIndex), ctx.bpm, true);
             hasPrevBoundary = true;
             bars.push_back(bar);
         }
+        return bars;
+    }
 
-        return buildSmfFromBars(bars, baseCtx.bpm, keymap, "GrooveMind Arrangement");
+    // composeBars(), written out as a MIDI file.
+    static std::vector<uint8_t> exportBars(const SongArranger* arranger,
+                                           int firstBar,
+                                           int numBars,
+                                           const GrooveComposer& composer,
+                                           const StyleLibrary& styles,
+                                           const DrummerLibrary& drummers,
+                                           const FeelEngine& feelEngine,
+                                           const CompositionContext& baseCtx,
+                                           const UserBarEditSet* userEdits,
+                                           KitKeymap keymap,
+                                           const char* trackName)
+    {
+        return buildSmfFromBars(composeBars(arranger, firstBar, numBars, composer, styles, drummers,
+                                            feelEngine, baseCtx, userEdits),
+                                baseCtx.bpm, keymap, trackName);
     }
 
     static bool writeBytesToFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes)

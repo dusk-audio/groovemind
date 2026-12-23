@@ -47,6 +47,48 @@ Copyright (c) 2021-2023, sfizz contributors. All rights reserved.
 
 ---
 
+## Swirly Drums — CC0 1.0
+
+The sounds of the built-in brush kit (`assets/brushes`) are made from **Swirly Drums** by Karoryfer
+Samples ([sfzinstruments/karoryfer.swirly-drums](https://github.com/sfzinstruments/karoryfer.swirly-drums)),
+dedicated to the public domain under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/). `assets/brushes/README.md` says what
+was done to them.
+
+---
+
+## Sampled drum kits — CC0 1.0
+
+The kits of the expansion pack that `tools/make_drum_kits.py` builds (it is distributed apart from the
+plug-in) are made from these libraries, dedicated to the public domain under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/):
+
+- **Big Rusty Drums** by Karoryfer Samples ([sfzinstruments/karoryfer.big-rusty-drums](https://github.com/sfzinstruments/karoryfer.big-rusty-drums))
+- **Unruly Drums** by Karoryfer Samples ([sfzinstruments/karoryfer.unruly-drums](https://github.com/sfzinstruments/karoryfer.unruly-drums))
+- **Frankensnare** by Karoryfer Samples ([sfzinstruments/karoryfer.frankensnare](https://github.com/sfzinstruments/karoryfer.frankensnare))
+- **Gogodze Phu Vol II** by Karoryfer Samples ([sfzinstruments/karoryfer.gogodze-phu-vol-ii](https://github.com/sfzinstruments/karoryfer.gogodze-phu-vol-ii))
+- **Virtuosity Drums** by Versilian Studios and Karoryfer Samples ([sfzinstruments/virtuosity_drums](https://github.com/sfzinstruments/virtuosity_drums))
+
+The pack repeats these credits in its `CREDITS.txt`. The drum machine in it is computed and contains no
+recordings.
+
+---
+
+## Groove MIDI Dataset — CC BY 4.0
+
+The recorded fills of `Expansions/GrooveMind Fills.gmpak` (801 fills) are cut from the fill
+performances of the Groove MIDI Dataset by `tools/make_gmd_fills.py` (see `DATASETS.md`). The dataset is
+made available by Google LLC under
+[Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/):
+
+> Groove MIDI Dataset, Google Magenta, released under CC-BY 4.0.
+> Gillick, J., Roberts, A., Engel, J., Eck, D., & Bamman, D. (2019).
+> "Learning to Groove with Inverse Sequence Transformations." ICML 2019.
+
+The pack's `manifest.json` repeats this attribution.
+
+---
+
 ## DAF / DISTRHO Plugin Framework (DPF) — ISC
 
 DAF ([dusk-audio/DAF](https://github.com/dusk-audio/DAF)) is a fork of the

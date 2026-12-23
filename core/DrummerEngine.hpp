@@ -3,19 +3,17 @@
 //
 // DrummerEngine.hpp — Unified, framework-free, RT-safe GrooveMind core engine
 // coordinating procedural Style/Drummer composition, 4-limb simulation,
-// FeelEngine, SongArranger + LiveLoop, Limb Bar Editor, Follow Mode,
+// FeelEngine, SongArranger + LiveLoop, Limb Bar Editor, following another track,
 // MIDI Controller Mapping, dusk-fizz SFZ Drum Sampler, and 8-Bus DrumMixer.
 
 #pragma once
 
-#include "AudioAnalyzer.hpp"
 #include "DrumMixer.hpp"
 #include "DrummerModel.hpp"
 #include "DrumTypes.hpp"
 #include "ExpansionManager.hpp"
 #include "FeelEngine.hpp"
 #include "GrooveComposer.hpp"
-#include "GrooveExtractor.hpp"
 #include "GrooveMindParams.hpp"
 #include "MidiControllerMap.hpp"
 #include "MidiEventBuffer.hpp"
@@ -23,9 +21,11 @@
 #include "SfzDrumSampler.hpp"
 #include "SongArranger.hpp"
 #include "StyleModel.hpp"
+#include "TrackFollower.hpp"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -132,7 +132,7 @@ enum class EngineCommandKind : uint8_t
     ResetArranger,
     SetPocketTrim,
     SetLayerFlags,
-    SetFeelVariations,
+    SetPowerVariation,
     SetExpansionStyleIndex,
     SetExpansionDrummerIndex
 };
@@ -165,18 +165,34 @@ struct EngineTelemetrySnapshot
     int    partTotalBars    = 4;
     bool   liveLoopActive   = false;
     int    liveLoopBars     = 2;
-    bool   followActive     = false;
-    float  followEnergy     = 0.0f;
+    bool   hearsTrack       = false; // the track to follow plays right now
     int    styleIndex       = 0;
     int    drummerIndex     = 0;
     int    sectionIndex     = 1;
     int    droppedConflicts = 0;
     int    reassignedLimbs  = 0;
     bool   gmdStatsLoaded   = false;
+    float  swirlTurn        = 0.0f; // how far round its circle a stirring brush is [0, 1)
 
     std::array<float, kNumDrumPieces> pieceEnergy{};
     std::array<float, kNumLimbs>      limbEnergy{};
     std::array<MixerBusMeters, kNumMixerBuses> mixerMeters{};
+};
+
+// The session player's plan for the region around one bar, for display.
+struct SessionRegionPlan
+{
+    static constexpr int kMaxBars = 32;
+
+    int             firstBar     = 0;
+    int             bars         = 8;
+    int             steps        = 16; // grid of the fill steps in `bar`
+    int             sectionIndex = 1;
+    TempoFeel       feel         = TempoFeel::Normal;
+    TimekeeperFocus timekeeper   = TimekeeperFocus::HiHat;
+    bool            brushes      = false; // what is in the drummer's hands, whoever decided it
+    FollowedRegion  followed{};           // what the kick goes along with, on the same grid
+    std::array<SessionBarState, kMaxBars> bar{};
 };
 
 class DrummerEngine
@@ -196,11 +212,24 @@ public:
     bool loadFeelStats(const std::filesystem::path& timingStatsPath);
     int  scanExpansions(const std::filesystem::path& expansionsDir);
     void refreshSfzKits();
+    // Has the kit in use loaded, and waits until it plays or turns out to be missing. Playing
+    // keeps it up to date by itself; this is for whatever starts right afterwards.
+    bool settleKit(std::chrono::milliseconds patience);
 
     // Parameters (lock-free, RT-safe).
     void  setParameter(uint32_t index, float value) noexcept;
     float getParameter(uint32_t index) const noexcept;
     void  triggerManualFill() noexcept;
+
+    // Session player: a new take of the groove, and of the fills unless they are locked. RT-safe.
+    void  regenerate() noexcept;
+
+    // Session player: kick & snare steps used while Manual Pattern is on. `slot` counts 16 per
+    // bar (see ManualPattern). Any thread, lock-free.
+    void          setManualStep(bool snare, int slot, bool on) noexcept;
+    void          setManualBars(int bars) noexcept;
+    void          clearManualPattern() noexcept;
+    ManualPattern manualPattern() const noexcept;
 
     // Lock-free UI -> RT command submission.
     bool postCommand(const EngineCommand& cmd) noexcept
@@ -211,6 +240,7 @@ public:
     }
 
     // Direct RT-safe MIDI input handlers (called from DAF run()).
+    // Velocity 0 = note off, which only a swirl listens to: it goes on for as long as it is held.
     void handleIncomingMidiNote(uint8_t note, uint8_t velocity, int delaySamples) noexcept;
     void handleIncomingMidiCc(uint8_t cc, uint8_t value) noexcept;
 
@@ -232,9 +262,27 @@ public:
     ComposedBar             getDisplayBarSnapshot() const noexcept;
     SongArranger            getArrangerSnapshot() const noexcept;
     UserBarEditSet          getUserEditsSnapshot() const noexcept;
+    SessionRegionPlan       getSessionRegionPlan(int barIndex) const noexcept;
+    // Whether the style, the drummer or the kit is about brushes, so that "Auto" picks them up.
+    bool                    prefersBrushes(int styleIndex, int drummerIndex) const noexcept;
+    // Which of GrooveMind's own kits is to play: the chosen one, or else what suits the style,
+    // the drummer and what is in their hands. An SFZ kit of the user's goes before it.
+    int                     stockKitInUse() const noexcept;
 
-    // Non-RT MIDI export helpers (Current Bar, LiveLoop, or Full Arrangement).
+    // The track on the side chain, as far as it has been heard. It stays known until it plays
+    // something else or is forgotten, and is saved with the project.
+    const HeardTrack&       heardTrack() const noexcept { return heard_; }
+    void                    forgetTrack() noexcept;
+
+    // The bars of `plan` as playback and region export compose them, and one bar of the groove with
+    // another choice for the kick & snare, timekeeper or percussion pattern. For the editor to
+    // draw: they allocate, so never call them from run().
+    std::vector<ComposedBar> composeRegion(const SessionRegionPlan& plan) const;
+    ComposedBar              previewPattern(int barIndex, uint32_t paramIndex, int choice) const;
+
+    // Non-RT MIDI export helpers (Current Bar, Region around a bar, LiveLoop, or Full Arrangement).
     std::vector<uint8_t> exportCurrentBarMidi() const;
+    std::vector<uint8_t> exportRegionMidi(int barIndex) const;
     std::vector<uint8_t> exportLiveLoopMidi() const;
     std::vector<uint8_t> exportArrangementMidi() const;
 
@@ -263,7 +311,6 @@ public:
     bool  grooveLayerEnabled() const noexcept { return enableGrooveLayer_.load(std::memory_order_relaxed); }
     bool  accentLayerEnabled() const noexcept { return enableAccentLayer_.load(std::memory_order_relaxed); }
     bool  fillLayerEnabled() const noexcept   { return enableFillLayer_.load(std::memory_order_relaxed); }
-    float timingVariation() const noexcept    { return timingVariation_.load(std::memory_order_relaxed); }
     float powerVariation() const noexcept     { return powerVariation_.load(std::memory_order_relaxed); }
     float pocketTrimMs(DrumFamily fam) const noexcept
     {
@@ -273,13 +320,20 @@ public:
 private:
     void drainCommands() noexcept;
     void applyMidiCcAction(const MidiCcAction& action) noexcept;
+    void chooseBuiltIn(uint32_t index, float value) noexcept;
+    CompositionContext buildBaseContext(double bpm) const noexcept; // parameters only, any thread
+    int  styleInUse() const noexcept;
+    int  drummerInUse() const noexcept;
+    bool brushesInHand(int styleIndex, int drummerIndex) const noexcept;
+    void askForKit() noexcept;
+    std::vector<ComposedBar> composeBars(int firstBar, int bars, const CompositionContext& globals,
+                                         const UserBarEditSet* edits) const; // allocates: editor and export only
     CompositionContext buildContextForBar(int barIndex, double bpm, ArrangerBarDecision& outArrDec) const noexcept;
-    CompositionContext buildExportBaseContext(double bpm) const noexcept;
     ComposedBar applyUserEditsToLiveLoopBar(const ComposedBar& baseBar,
                                             const UserBarEditSet& edits,
                                             double bpm,
                                             const LimbBoundaryState* prevBoundary = nullptr) const noexcept;
-    void ensureBarComposed(int barIndex, double bpm) noexcept;
+    void ensureBarComposed(int barIndex, double bpm, bool keepForLoop = true) noexcept;
     void publishDisplayBar(const ComposedBar& bar) noexcept;
     void publishArrangerSnapshot() noexcept;
     void publishUserEditsSnapshot() noexcept;
@@ -289,13 +343,16 @@ private:
     int    maxBlockSize_ = 1024;
 
     std::array<std::atomic<float>, PARAM_COUNT> params_{};
-    std::atomic<int>   activeStyleOverride_{ -1 };   // >=0 selects expansion style beyond 0..11
-    std::atomic<int>   activeDrummerOverride_{ -1 }; // >=0 selects expansion drummer beyond 0..5
+    std::atomic<int>   activeStyleOverride_{ -1 };   // >=0 selects an expansion style beyond the built-in ones
+    std::atomic<int>   activeDrummerOverride_{ -1 }; // >=0 selects an expansion drummer beyond the built-in ones
+    // An older project was restored whose state does not say which parameter value lies under the expansion's
+    // choice: the value that comes next is that one, not a new choice.
+    std::atomic<bool>  styleValueDue_{ false };
+    std::atomic<bool>  drummerValueDue_{ false };
 
     std::atomic<bool>  enableGrooveLayer_{ true };
     std::atomic<bool>  enableAccentLayer_{ true };
     std::atomic<bool>  enableFillLayer_{ true };
-    std::atomic<float> timingVariation_{ 0.50f };
     std::atomic<float> powerVariation_{ 0.50f };
     std::array<std::atomic<float>, kNumDrumFamilies> pocketTrimMs_{};
 
@@ -311,8 +368,8 @@ private:
     DrumMixer            mixer_;
     MidiControllerMap    midiMap_;
     ExpansionManager     expansions_;
-    AudioAnalyzer        audioAnalyzer_;
-    FollowModeController followController_;
+    HeardTrack           heard_;
+    TrackListener        listener_;
 
     // Pre-allocated audio scratch buffers for sampler -> mixer routing (zero alloc in processBlock).
     std::array<std::vector<float>, kNumMixerBuses> scratchBusL_;
@@ -321,11 +378,19 @@ private:
     // RT playback & bar composition state.
     bool     wasPlaying_           = false;
     double   internalPpq_          = 0.0;
-    double   lastBlockEndPpq_      = -1.0;
+    static constexpr double kNoPosition = -1.0e9;
+    double   lastBlockEndPpq_      = kNoPosition;
+    double   idleHostPpq_          = 0.0;   // host position the display was last set to
+    bool     browsing_             = false; // stopped, and the playhead moved since
     double   lastKnownBpm_         = 120.0;
     int      composedBarIndex_     = -1;
+    uint32_t heardGeneration_      = 0;     // of heard_ when the bar was composed
     std::atomic<bool> barDirty_{ true };
     std::atomic<uint32_t> variationSeed_{ 1u };
+    std::atomic<uint32_t> fillSeed_{ 1u };
+    std::atomic<uint64_t> manualKick_{ 0u };
+    std::atomic<uint64_t> manualSnare_{ 0u };
+    std::atomic<int>      manualBars_{ 1 };
     std::atomic<bool> manualFillPending_{ false };
     int      lastBarTriggeredFill_ = -100;
     bool     prevBarWasFill_       = false;
@@ -345,9 +410,23 @@ private:
         bool    active = false;
         uint8_t note   = 36;
         int     samplesRemaining = 0;
+        bool    onBeat = false; // lasts as long as a sweep or swirl: ends at `beat` on the song's clock
+        double  beat   = 0.0;
     };
     static constexpr int kMaxPendingNoteOffs = 64;
     std::array<PendingNoteOff, kMaxPendingNoteOffs> pendingNoteOffs_{};
+
+    // A swirl held on the MIDI input. Delays count samples from the start of the next block.
+    struct HeldSwirl
+    {
+        bool  held   = false;
+        float level  = 0.0f;
+        int   from   = -1;   // it began there, or earlier
+        int   to     = -1;   // it ended there, or not yet
+    };
+    HeldSwirl heldSwirl_{};
+    double    idleBeat_ = 0.0;   // the clock a swirl turns by while nothing plays
+    bool      brushes_  = false; // what the current bar was composed for
 
     // UI -> RT lock-free command queue.
     SpscRingQueue<EngineCommand, 128> cmdQueue_;
@@ -389,8 +468,8 @@ private:
     std::atomic<int>    telPartTotalBars_{ 4 };
     std::atomic<bool>   telLiveLoopActive_{ false };
     std::atomic<int>    telLiveLoopBars_{ 2 };
-    std::atomic<bool>   telFollowActive_{ false };
-    std::atomic<float>  telFollowEnergy_{ 0.0f };
+    std::atomic<bool>   telHearsTrack_{ false };
+    std::atomic<float>  telSwirlTurn_{ 0.0f };
     std::atomic<int>    telDroppedConflicts_{ 0 };
     std::atomic<int>    telReassignedLimbs_{ 0 };
 
