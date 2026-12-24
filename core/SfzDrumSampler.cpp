@@ -642,6 +642,17 @@ uint8_t noteForPiece(DrumPiece piece, KitKeymap map, const std::bitset<128>& not
     return note >= 0 ? static_cast<uint8_t>(note) : pieceToMidiNote(piece, map);
 }
 
+// Every sound of a kit comes through here. A damaged recording can hold values that are no numbers.
+// One of them would stay in the mixer's filters for good, and in the level a kit is given.
+void renderKit(sfizz_synth_t* synth, float** chans, int numFrames) noexcept
+{
+    sfizz_render_block(synth, chans, kNumMixerBuses * 2, numFrames);
+    for (int c = 0; c < kNumMixerBuses * 2; ++c)
+        for (int n = 0; n < numFrames; ++n)
+            if (!std::isfinite(chans[c][n]))
+                chans[c][n] = 0.0f;
+}
+
 struct KitLevel
 {
     float volumeDb  = 0.0f; // brings the kit's backbeat to where every kit has it
@@ -677,7 +688,7 @@ KitLevel measureKit(sfizz_synth_t* synth, int snareNote, bool brushes, double sa
     {
         for (auto& b : buses)
             std::fill(b.begin(), b.end(), 0.0f);
-        sfizz_render_block(synth, chans.data(), kNumMixerBuses * 2, blockSize);
+        renderKit(synth, chans.data(), blockSize);
         const int frames = std::min(blockSize, allFrames - done);
         for (int n = 0; n < frames; ++n)
         {
@@ -1077,7 +1088,7 @@ void SfzDrumSampler::renderDepartingKit(const LoadedKit* justRendered,
         float* chans[kNumMixerBuses * 2];
         for (size_t c = 0; c < static_cast<size_t>(kNumMixerBuses) * 2; ++c)
             chans[c] = departingBuf_.data() + c * frames;
-        sfizz_render_block(kit->synth, chans, kNumMixerBuses * 2, numFrames);
+        renderKit(kit->synth, chans, numFrames);
 
         const float step = 1.0f / (kDepartSeconds * static_cast<float>(sampleRate_.load(std::memory_order_relaxed)));
         for (int b = 0; b < kNumMixerBuses; ++b)
@@ -1994,7 +2005,7 @@ void SfzDrumSampler::renderBlock(float* const busL[kNumMixerBuses],
                 chans[b * 2 + 0] = busL[b];
                 chans[b * 2 + 1] = busR[b];
             }
-            sfizz_render_block(kit->synth, chans, kNumMixerBuses * 2, numFrames);
+            renderKit(kit->synth, chans, numFrames);
             telemetryActiveVoices_.store(sfizz_get_num_active_voices(kit->synth), std::memory_order_relaxed);
             sfzProvidesRoom = kit->hasRoomBus;
             sfzRepeats      = kit->hasRepeats;

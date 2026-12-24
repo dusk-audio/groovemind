@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <thread>
 #include <vector>
@@ -1122,6 +1123,89 @@ void testStrokesEnd()
         sampler.renderBlock(pL, pR, kFrames);
     check(sampler.getTelemetry().activeVoices == 0, ("Every stroke of a kit comes to an end, "
               + std::to_string(sampler.getTelemetry().activeVoices) + " voices do not").c_str());
+    std::filesystem::remove_all(tmpDir, ec);
+#endif
+}
+
+// Kits come from anywhere. Neither a controller that does not exist nor a damaged recording may end the
+// host or silence the other drums. Up to `ae27c099`, dusk-fizz ended the program at both.
+void testFaultyKits()
+{
+#if defined(GROOVEMIND_HAS_DUSK_FIZZ) && GROOVEMIND_HAS_DUSK_FIZZ
+    const auto tmpDir = std::filesystem::temp_directory_path() / "groovemind_test_faulty_kits";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    check(writeTestWav(tmpDir / "kick.wav", 110.0f, 0.20f) && writeTestWav(tmpDir / "snare.wav", 220.0f, 0.20f), "Write drum samples");
+    {
+        // As 32-bit float, with the values that are no numbers right at the start and further on
+        std::vector<float> samples(9600);
+        for (size_t i = 0; i < samples.size(); ++i)
+            samples[i] = 0.5f * std::sin(0.03f * static_cast<float>(i));
+        samples[10] = samples[5000] = std::numeric_limits<float>::quiet_NaN();
+        samples[20] = samples[6000] = std::numeric_limits<float>::infinity();
+        const uint32_t bytes = static_cast<uint32_t>(samples.size() * sizeof(float));
+        const uint32_t riff[] = { 36 + bytes }, format[] = { 16, 3 | (1 << 16), 48000, 48000 * 4, 4 | (32 << 16) };
+        std::ofstream ofs(tmpDir / "damaged.wav", std::ios::binary);
+        ofs.write("RIFF", 4).write(reinterpret_cast<const char*>(riff), sizeof riff).write("WAVEfmt ", 8);
+        ofs.write(reinterpret_cast<const char*>(format), sizeof format).write("data", 4);
+        ofs.write(reinterpret_cast<const char*>(&bytes), sizeof bytes).write(reinterpret_cast<const char*>(samples.data()), bytes);
+        check(ofs.good(), "Write a damaged sample");
+    }
+
+    constexpr int kFrames = 512;
+    std::array<std::array<float, kFrames>, kNumMixerBuses> l{}, r{};
+    float* pL[kNumMixerBuses];
+    float* pR[kNumMixerBuses];
+    for (size_t b = 0; b < kNumMixerBuses; ++b)
+    {
+        pL[b] = l[b].data();
+        pR[b] = r[b].data();
+    }
+    // How loud a hit is, or -1 if something in it is no number
+    const auto play = [&](SfzDrumSampler& sampler, DrumPiece piece) {
+        double energy = 0.0;
+        bool   valid  = true;
+        sampler.triggerHit(piece, 0.8f, Limb::RightHand, 0);
+        for (int block = 0; block < 30; ++block)
+        {
+            sampler.renderBlock(pL, pR, kFrames);
+            for (size_t b = 0; b < kNumMixerBuses; ++b)
+                for (size_t n = 0; n < kFrames; ++n)
+                {
+                    valid = valid && std::isfinite(l[b][n]) && std::isfinite(r[b][n]);
+                    energy += static_cast<double>(l[b][n] * l[b][n] + r[b][n] * r[b][n]);
+                }
+        }
+        return valid ? energy : -1.0;
+    };
+    const auto writeKit = [&](const std::string& control, const std::string& kick, const char* snare) {
+        std::ofstream(tmpDir / "kit.sfz") << control << "<region> key=36 loop_mode=one_shot sample=kick.wav" << kick
+                                          << "\n<region> key=38 loop_mode=one_shot sample=" << snare << "\n";
+        return tmpDir / "kit.sfz";
+    };
+
+    const std::pair<const char*, const char*> kits[] = {
+        { "<control> set_cc512=64\n", "" }, { "<control> set_hdcc512=0.5\n", "" }, { "<control> label_cc512=Room\n", "" },
+        { "", " delay_oncc512=1" }, { "", " offset_oncc512=100" }, { "", " end_oncc512=100" },
+        { "", " lfo1_freq=1 lfo1_pitch=5 lfo1_delay_oncc512=1" },
+    };
+    for (const auto& [control, kick] : kits)
+    {
+        SfzDrumSampler sampler;
+        sampler.prepare(48000.0, kFrames);
+        check(sampler.loadSfzFileSync(writeKit(control, kick, "snare.wav"), KitKeymap::GM) && play(sampler, DrumPiece::Kick) > 0.0,
+              (std::string("A kit with a controller that does not exist plays: ") + control + kick).c_str());
+    }
+
+    SfzDrumSampler sampler;
+    sampler.prepare(48000.0, kFrames);
+    check(sampler.loadSfzFileSync(writeKit("", "", "damaged.wav"), KitKeymap::GM), "A kit with a damaged recording loads");
+    const double before = play(sampler, DrumPiece::Kick);
+    check(before > 0.0, "Its other drums have a level");
+    check(play(sampler, DrumPiece::Snare) > 0.0, "What is left of the damaged one is heard");
+    const double after = play(sampler, DrumPiece::Kick);
+    check(after > 0.5 * before && after < 2.0 * before, "And the others play on as before");
     std::filesystem::remove_all(tmpDir, ec);
 #endif
 }
@@ -2994,6 +3078,7 @@ int main()
     testBrushKit();
     testBrushesInSfzKits();
     testStrokesEnd();
+    testFaultyKits();
     testStockKits();
     testPr1MidiExportAndWorkstationStatePersistence();
     testMuteClearsMeters();
