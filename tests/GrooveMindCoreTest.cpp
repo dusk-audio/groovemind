@@ -1203,6 +1203,7 @@ void testFaultyKits()
     check(sampler.loadSfzFileSync(writeKit("", "", "damaged.wav"), KitKeymap::GM), "A kit with a damaged recording loads");
     const double before = play(sampler, DrumPiece::Kick);
     check(before > 0.0, "Its other drums have a level");
+    sampler.reset(); // Or the room would still ring from the kick
     check(play(sampler, DrumPiece::Snare) > 0.0, "What is left of the damaged one is heard");
     const double after = play(sampler, DrumPiece::Kick);
     check(after > 0.5 * before && after < 2.0 * before, "And the others play on as before");
