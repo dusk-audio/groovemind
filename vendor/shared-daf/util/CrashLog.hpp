@@ -86,6 +86,11 @@
 //   * A handler we chain into that recovers by siglongjmp rather than returning
 //     will make us log that thread's next fault twice. Bounded by the record
 //     cap, and preferred over the alternative; see crashHandler().
+//   * macOS never reports SA_RESETHAND: sigaction() returns a one-shot handler
+//     without the flag, for every signal. There we take it for a lasting one.
+//     uninstall() puts it back as such, and if it returns from a real fault, it
+//     is called again for the same fault without end, where the process would
+//     have ended after the first call without us. Linux reports the flag.
 //   * STACK OVERFLOW is not reliably covered. SA_ONSTACK is set, but it only
 //     takes effect if the faulting thread already has an alternate stack, and
 //     installing one ourselves is rejected in install() for the reasons given
