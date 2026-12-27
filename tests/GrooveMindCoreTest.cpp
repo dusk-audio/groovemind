@@ -1866,8 +1866,15 @@ void testCrashLogPosixSemantics()
         sigemptyset(&hostAct.sa_mask);
         hostAct.sa_flags = SA_RESETHAND;
         ::sigaction(SIGSYS, &hostAct, nullptr);
+        struct sigaction told{};
+        ::sigaction(SIGSYS, nullptr, &told);
 
         DuskCrashLog::install("GrooveMindTest", "0.2.0");
+        // macOS leaves SA_RESETHAND out when it is asked for a handler, so install() cannot see it there
+        // (KNOWN LIMITS in CrashLog.hpp). What the crash log does with the flag is tested all the same.
+        if ((told.sa_flags & SA_RESETHAND) == 0)
+            check(DuskCrashLog::detail::publishPreviousAction(DuskCrashLog::detail::signalSlot(SIGSYS), hostAct),
+                  "The crash log takes a one-shot host handler");
         ::raise(SIGSYS);
         check(gTestSigSysCount.load(std::memory_order_relaxed) == 1,
               "CrashLog chains once to SA_RESETHAND host handler");
